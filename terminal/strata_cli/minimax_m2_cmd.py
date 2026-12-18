@@ -1,5 +1,6 @@
 """Source build launcher for the MiniMax M2.7 shape engine."""
 import json
+import math
 from pathlib import Path
 import subprocess
 import sys
@@ -43,6 +44,10 @@ def add_options(p):
     p.add_argument("--parallel", type=int, default=1, help="independent conversations sharing batched decode (1..8)")
     p.add_argument("--suffix-draft", type=int, help="draft from an earlier suffix of at least N tokens (3..32)")
     p.add_argument("--lookup-max-t", type=int, default=8, help="verification window including the input (2..8)")
+    p.add_argument("--expert-profile", type=Path, help="start with a trusted Strata STRP expert ranking")
+    p.add_argument("--expert-profile-save", type=Path, help="save and reuse this model's learned STRP ranking")
+    p.add_argument("--expert-profile-save-every", type=float, metavar="MINUTES",
+                   help="save between requests (default 10, 0 for clean exit only)")
     p.add_argument("--fixed-expert-cache", action="store_true",
                    help="keep the initial expert placement for comparisons across requests")
     p.add_argument("--cpu-experts", type=_workers, metavar="WORKERS|auto",
@@ -110,6 +115,18 @@ def config(a, *, bundle=None, preview=False):
             args.append("--rp-cache")
     args.extend(["--balance-layers", "--kv8", "--split-decode", "--fast-attention", "--fast-experts",
                  "--fast-projections", "--context", str(ctx), "--prefill-batch", str(a.prefill_batch)])
+    if a.expert_profile:
+        args.extend(["--expert-profile", str(a.expert_profile.expanduser().resolve(strict=True))])
+    if a.expert_profile_save:
+        path = a.expert_profile_save.expanduser()
+        if path.is_symlink() or not path.parent.is_dir() or (path.exists() and not path.is_file()):
+            raise ValueError("choose a regular --expert-profile-save file in an existing directory")
+        args.extend(["--expert-profile-save", str(path.resolve())])
+    if a.expert_profile_save_every is not None:
+        v = a.expert_profile_save_every
+        if not a.expert_profile_save or not math.isfinite(v) or v < 0:
+            raise ValueError("--expert-profile-save-every needs --expert-profile-save and nonnegative minutes")
+        args.extend(["--expert-profile-save-every", str(v)])
     if a.kv not in ("q8_0", "int8"):
         i = args.index("--kv8")
         args[i:i+1] = ["--kv", a.kv]

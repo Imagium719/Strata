@@ -76,6 +76,17 @@ class MiniMax(unittest.TestCase):
             with self.assertRaises(ValueError):
                 launcher.config(a)
             a.gpu = "0"
+            cfg = launcher.config(a)
+            learned = root / "learned.bin"
+            keys = ["--expert-profile-save", str(learned.resolve()), "--expert-profile-save-every", "0.0"]
+            a.expert_profile_save_every = 0.0
+            with self.assertRaises(ValueError):
+                launcher.config(a)
+            a.expert_profile_save = learned
+            self.assertTrue(all(x in server.engine_args(launcher.config(a)) for x in keys))
+            self.assertEqual(server.engine_args(dict(cfg, expert_profile_save=keys[1],
+                                                     expert_profile_save_every=0.0))[-4:], keys)
+            self.assertFalse(learned.exists())
             (root / "m.m2rp").write_bytes(b"truncated")
             with self.assertRaises(ValueError):
                 launcher.config(a)

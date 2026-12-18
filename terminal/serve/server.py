@@ -4043,7 +4043,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     if inkling_kind.is_inkling(cfg):             # the Inkling-2-Mini engine takes its own flags (serve/inkling_kind.py)
         return inkling_kind.engine_args(cfg, exe, announce=announce)
     if minimax_m2_kind.is_m2(cfg):
-        return minimax_m2_kind.engine_args(cfg)
+        return learned_profile_args(cfg, minimax_m2_kind.engine_args(cfg))
     if ling32_kind.is_ling32(cfg):               # the Ling-3.2-Air engine takes its own flags (serve/ling32_kind.py)
         return ling32_kind.engine_args(cfg, exe, announce=announce)
     args = list(cfg["args"])

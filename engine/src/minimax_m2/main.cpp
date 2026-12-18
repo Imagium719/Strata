@@ -17,6 +17,7 @@
 #include "ling32_kernels.hpp"
 #include "ops.hpp"
 #include "residency.hpp"
+#include "profile.hpp"
 #include "routes.hpp"
 #include "sampler.hpp"
 #include "sessions.hpp"
@@ -275,6 +276,8 @@ struct Model {
     int eos = -1;
     int capacity = 1;
     std::string tensor_map, cache_order;
+    ExpertProfile profile;
+    void save_profile(bool closing);
     bool adaptive = false, rp_cache = false;
     Routes* routes = nullptr;
     // Only the optional comparison needs token-level routes, in [layer, position, rank] order.
@@ -503,11 +506,20 @@ void Model::load(const std::string& path, bool plan) {
         }
         require(!(order >> extra) && order.eof(), "unexpected cache priority entries");
         std::cerr << "Using calibrated expert placement for " << hash << "\n";
-    } else if (!mixed && (n_cards != visible || host_cap != size_t(-1))) {
+    } else if (!mixed && (n_cards != visible || host_cap != size_t(-1) || profile.enabled())) {
         // Standard GGUF has no RP calibration. Keep the original round-robin
         // placement and use the same order to assign its overflow to tiers.
         for (int e = 0; e < count_experts; ++e)
             for (int i = 0; i < Layers; ++i) priority.emplace_back(i, e);
+    }
+    std::vector<strata::core::SessionModelFile> files{{"model", file.shard(0).path()}};
+    for (size_t i = 1; i < file.size(); ++i)
+        files.push_back({"shard" + std::to_string(i), file.shard(i).path()});
+    if (!cache_order.empty()) files.push_back({"priority", cache_order});
+    if (profile.enabled()) {
+        profile.open(count_experts, files, priority);
+        // Counting every selected ID needs the ordinary route readback.
+        if (profile.collecting()) resident_graph = false;
     }
     // Allow for the batched workspace already allocated in init.
     // A dedicated input-only worker allocates all its workspaces at startup.
@@ -903,10 +915,6 @@ void Model::load(const std::string& path, bool plan) {
     if (session_config.enabled()) {
         Sessions::Planes planes;
         for (int i = 0; i < Layers; ++i) planes[i] = layers[i].kv;
-        std::vector<strata::core::SessionModelFile> files{{"model", file.shard(0).path()}};
-        for (size_t i = 1; i < file.size(); ++i)
-            files.push_back({"shard" + std::to_string(i), file.shard(i).path()});
-        if (!cache_order.empty()) files.push_back({"priority", cache_order});
         std::ostringstream settings;
         settings << MM2_BUILD_ARCH << ' ' << fast_attention << fast_projections << fast_experts << split_decode
                  << ' ' << cpu_workers << ' ' << cpu_limit << ' ' << cpu_percent << ' ' << cpu_prefill
@@ -915,6 +923,25 @@ void Model::load(const std::string& path, bool plan) {
     }
     std::cerr << "Loaded " << double(copied) / GiB << " GiB in "
               << std::chrono::duration<double>(Clock::now() - start).count() << " s\n";
+}
+
+void Model::save_profile(bool closing) {
+    if (!profile.due(closing)) return;
+    std::vector<uint8_t> live(Layers * count_experts);
+    for (int i = 0; i < Layers; ++i) {
+        auto& l = layers[i];
+        for (size_t j = 0; j < l.groups.size(); ++j) {
+            auto& group = l.groups[j];
+            const auto& map = cards[l.card].banks[j].at(i);
+            for (int e = 0; e < group.count; ++e)
+                live[i*count_experts + group.first_id + e] = map.device[e] != nullptr;
+        }
+    }
+    try {
+        profile.save(live);
+    } catch (const std::exception& ex) {
+        std::cerr << "Could not save expert profile: " << ex.what() << "\n";
+    }
 }
 
 void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::vector<float>* scores, bool prompt,
@@ -1045,6 +1072,7 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
             for (int k = 0; k < rows * Top; ++k)
                 require(selected[k] >= 0 && selected[k] < count_experts, "router selected padded row");
         if (!trace.empty()) std::copy_n(selected, rows * Top, trace.data() + (size_t(i) * Context + pos) * Top);
+        if (profile.collecting()) profile.observe(i, selected, rows);
         if (routes) routes->observe(prompt, i, rows, selected, c.gates.data());
         if (req) {
             for (int t = 0; t < rows; t++) {
@@ -1435,6 +1463,16 @@ int main(int argc, char** argv) try {
             model.cpu_percent = number(value(), 1, 100);
         } else if (arg == "--cpu-expert-kib") {
             model.cpu_limit = size_t(number(value(), 1, 65536))*1024;
+        } else if (arg == "--expert-profile") {
+            model.profile.input = value();
+        } else if (arg == "--expert-profile-save") {
+            model.profile.output = value();
+        } else if (arg == "--expert-profile-save-every") {
+            auto text = value();
+            size_t end = 0;
+            model.profile.minutes = std::stod(text, &end);
+            require(end == text.size() && std::isfinite(model.profile.minutes) && model.profile.minutes >= 0,
+                    "expected a nonnegative interval in minutes");
         } else if (arg == "--cache-order") {
             model.cache_order = value();
         } else if (arg == "--balance-layers") {
@@ -1570,6 +1608,7 @@ int main(int argc, char** argv) try {
 #ifndef STRATA_NATIVE_EXPERTS
     require(!model.cpu_workers, "CPU experts require STRATA_NATIVE_EXPERTS=ON");
 #endif
+    require(!model.profile.enabled() || chat || plan, "expert profiles need chat, serve or plan");
     require(!model.rp_cache || !model.cache_order.empty(), "--rp-cache requires --cache-order");
     if (model.rp_cache) std::cerr << "RP expert placement, checks every 8 tokens, margin 6, prior 2\n";
     require(!model.capture_pipeline || (model.capture_context && model.capacity <= 256 &&

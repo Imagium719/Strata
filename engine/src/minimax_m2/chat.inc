@@ -87,6 +87,7 @@ void chat_loop(Model& model, bool serve) {
     DecodeSlots batch(model.parallel);
     std::vector<float> scores(Vocab);
     for (std::string line;;) {
+        if (!batch.running) model.save_profile(false);
         if (serve) {
             if (!batch.next(model, in, line)) break;
         } else if (!std::getline(std::cin, line) || line == "quit") break;
@@ -246,4 +247,5 @@ void chat_loop(Model& model, bool serve) {
             if (admission) std::cout << "BADM " << slot << " " << continuing << std::endl;
         } else std::cout << "END " << reason << std::endl;
     }
+    model.save_profile(true);
 }

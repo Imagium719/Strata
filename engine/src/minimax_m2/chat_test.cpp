@@ -29,6 +29,9 @@ std::vector<int> parse_ids(const std::string& input, size_t) {
 }
 
 struct Model {
+    int checkpoints = 0;
+    bool closed = false;
+    void save_profile(bool closing) { ++checkpoints; closed = closing; }
     int stride = 256, capacity = 32, eos = 200020;
     int suffix = 0, lookup_t = 4, active_slot = 0, parallel = 1;
     std::unique_ptr<CpuExperts> cpu_experts;
@@ -87,6 +90,7 @@ int main() {
     std::cin.rdbuf(input);
     std::cout.rdbuf(output);
     const auto wire = responses.str();
+    if (!model.closed || model.checkpoints < 2) return 11;
     if (wire.find("T 6\nT 200020\nDONE 2 3 ") == std::string::npos ||
         wire.find("ERR unsupported GEN key\nRESUME 3\nT 5\nT 200020\nDONE 2 3 ") == std::string::npos)
         return 1;
