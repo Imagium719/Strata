@@ -13,6 +13,7 @@
 #include "lookup.hpp"
 #include "file_tier.hpp"
 #include "helpers.hpp"
+#include "greedy.hpp"
 #include <bitset>
 #include "kv_storage.hpp"
 #include "ling32_kernels.hpp"
@@ -261,7 +262,8 @@ struct Model {
     bool auto_pipe = false;
     size_t cpu_limit = 0;
     std::unique_ptr<CpuExperts> cpu_experts;
-    bool decode_graph = false, resident_graph = false;
+    bool decode_graph = false, resident_graph = false, device_greedy = false;
+    GreedyHead head_pick;
     Kv mode = Kv::F16;
     int kv_resident = 0;
     SessionConfig session_config;
@@ -294,7 +296,14 @@ struct Model {
     std::vector<Byte> trace;
     bool fast_projections = false;
     void load(const std::string& path, bool plan);
-    void stage(int d, const int* ids, int pos, int rows, float* bridge, std::vector<float>* scores, bool prompt,
+    struct Output {
+        std::vector<float>* scores = nullptr;
+        int* picked = nullptr;
+        Output(std::vector<float>* storage) : scores(storage) {}
+        explicit Output(int& token) : picked(&token) {}
+    };
+    int greedy(int token, int pos);
+    void stage(int d, const int* ids, int pos, int rows, float* bridge, Output output, bool prompt,
                StudyRequest* req = nullptr, int first = -1, int last = -1, int window = 0,
                const DecodeRows* group = nullptr);
     void decode(const DecodeRows& group, std::vector<float>& scores);
@@ -546,6 +555,11 @@ void Model::load(const std::string& path, bool plan) {
         Card& c = cards[d];
         c.init(d, biggest, capacity, stride, d + 1 == n_cards ? outputs() : 0,
                mode, fast_experts);
+        if (device_greedy && d + 1 == n_cards) {
+            head_pick.scratch = c.allocate<Byte>(GreedyHead::bytes());
+            head_pick.result = c.allocate<GreedyHead::Result>(1);
+            GPU(cudaMemsetAsync(head_pick.scratch, 0, GreedyHead::bytes(), c.stream));
+        }
         if (decode_graph)
             c.graph.init({c.ids, c.indices, c.tokens, c.norm, c.weights, c.parts, c.tmp, c.staging, c.quant,
                           c.scratch, biggest});
@@ -1004,7 +1018,7 @@ void Model::save_profile(bool closing) {
     }
 }
 
-void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::vector<float>* scores, bool prompt,
+void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, Output output, bool prompt,
                   StudyRequest* req, int first, int last, int window, const DecodeRows* group) {
     if (first < 0) {
         first = cuts[d];
@@ -1222,16 +1236,33 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
             GPU(cudaStreamSynchronize(s));
             req->measure(row, logits);
         }
-    } else if (scores) {
+    } else if (output.scores || output.picked) {
         // A prompt needs just its last row. A verify window needs all rows.
-        const int count = int(scores->size() / Vocab);
+        auto* scores = output.scores;
+        const int count = scores ? int(scores->size() / Vocab) : 1;
         require(count >= 1 && count <= rows && count <= outputs() &&
-                scores->size() == size_t(count) * Vocab, "invalid output head batch");
+                (!scores || scores->size() == size_t(count) * Vocab), "invalid output head batch");
         K::native_qsa_rms_norm_weighted(c.x + (rows - count) * Hidden, final_norm, c.norm, Hidden, count, 1e-6f, s);
         K::native_q6_k_f32(head, c.norm, c.quant, c.logits, Hidden, Vocab, count, s);
+        if (output.picked) {
+            GreedyHead::Result result;
+            head_pick.launch(c.logits, s);
+            GPU(cudaMemcpyAsync(&result, head_pick.result, sizeof result, cudaMemcpyDeviceToHost, s));
+            GPU(cudaStreamSynchronize(s));
+            *output.picked = GreedyHead::checked(result);
+            return;
+        }
         GPU(cudaMemcpyAsync(scores->data(), c.logits, scores->size() * sizeof(float), cudaMemcpyDeviceToHost, s));
     }
     GPU(cudaStreamSynchronize(s));
+}
+
+int Model::greedy(int token, int pos) {
+    float bridge[Hidden];
+    int picked = -1;
+    for (int d = 0; d < n_cards; ++d)
+        stage(d, &token, pos, 1, bridge, Output(picked), false);
+    return picked;
 }
 
 void Model::decode(const DecodeRows& group, std::vector<float>& scores) {
@@ -1663,6 +1694,8 @@ int main(int argc, char** argv) try {
 #ifdef MM2_CALIBRATION
     if (check_steps || replay_mode) model.resident_graph = model.decode_graph;
 #endif
+    const char* greedy = std::getenv("STRATA_MM2_GPU_GREEDY");
+    model.device_greedy = model.decode_graph && (!greedy || std::string_view(greedy) != "0");
     require(!check_steps || check_steps < model.stride, "slot check exceeds the context");
     require(model.parallel == 1 || ((serve || plan || check_steps) && !model.study && !model.capture_context &&
                 model.capacity >= model.parallel), "--parallel needs --serve and --prefill-batch at least the slot count");

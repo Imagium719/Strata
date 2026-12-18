@@ -24,6 +24,11 @@ struct Sampler {
     std::vector<int> counts, touched;
     std::vector<float> bias;
 
+    bool plain_greedy() const {
+        return (!temperature || top_k == 1) && bias.empty() &&
+               (!window || (repetition == 1. && !presence && !frequency));
+    }
+
     // Strata's LP protocol reports raw head scores, before sampling filters,
     // private logit biases or penalties. Skip the padding at the end of M2.
     static std::string probabilities(const std::vector<float>& raw, int token, int k, const std::vector<int>& ids) {

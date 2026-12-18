@@ -28,8 +28,12 @@ void replay(Model& model) {
         check(target.front());
         const auto decode = Clock::now();
         for (int i = 0; i < steps; ++i) {
-            model.forward(target.data() + i, 1, start + i, 1, &scores, false);
-            check(target[i + 1]);
+            if (model.device_greedy)
+                match += model.greedy(target[i], start+i) == target[i+1];
+            else {
+                model.forward(target.data() + i, 1, start + i, 1, &scores, false);
+                check(target[i + 1]);
+            }
         }
         const auto end = Clock::now();
         const auto tg = model.take_stats();

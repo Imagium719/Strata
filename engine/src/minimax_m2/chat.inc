@@ -177,13 +177,17 @@ void chat_loop(Model& model, bool serve) {
             std::cout << "YIELDED " << slot << " " << read << std::endl;
             reason = "yield";
         }
+        // Retries, probabilities, penalties and verify windows need full scores.
+        const bool greedy = model.device_greedy && q.logprobs < 0 && q.sampler.plain_greedy();
         while (!yielded && made < q.limit) {
             if (in.stop.load()) { reason = "cancel"; break; }
             const bool decode = made != 0;
             const auto round = Clock::now();
             const int rows = decode && lookup ? lookup->prepare(n+fed, cached.back(), q.limit-made) : 1;
+            int picked = -1;
             if (decode) {
-                if (rows == 1) model.forward(&cached.back(), 1, n+fed, 1, &scores, false);
+                if (rows == 1 && greedy) picked = model.greedy(cached.back(), n+fed);
+                else if (rows == 1) model.forward(&cached.back(), 1, n+fed, 1, &scores, false);
                 else {
                     window.resize(size_t(rows) * Vocab);
                     model.forward(lookup->input.data(), rows, n+fed, rows, &window, false);
@@ -197,7 +201,7 @@ void chat_loop(Model& model, bool serve) {
                 fed += decode;
                 if (rows > 1) std::copy_n(window.data() + size_t(i) * Vocab, Vocab, scores.begin());
                 if (q.logprobs >= 0) raw = scores;
-                int token = q.sampler.next(scores, cached);
+                int token = picked >= 0 ? picked : q.sampler.next(scores, cached);
                 if (!closed && q.cap && made == q.cap && token != model.eos) token = EndThink;
                 closed |= token == EndThink;
                 std::cout << (serve ? "T " : "TOKEN ") << token;
