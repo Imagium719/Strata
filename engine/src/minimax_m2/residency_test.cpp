@@ -119,6 +119,23 @@ int main() try {
     r.set_adaptive(false);
     check(!feed(0, 255, 256) && r.at(First).host[255], "disabled adaptation changed mapping");
     verify(r);
+    // The optional Strata decode-window policy pairs several independent
+    // misses, discounts old observations and never admits the same slot twice.
+    r.set_adaptive(true);
+    std::vector<Residency::Candidate> moves;
+    std::array<int, Top> step{240, 241, 1, 2, 3, 4, 5, 6};
+    r.count_window(First, step.data(), 1);
+    r.rank_window(First, 1.f, 1.5f, moves);
+    check(moves.empty(), "one miss should not qualify");
+    r.count_window(First, step.data(), 1);
+    r.rank_window(First, 0.f, 1.5f, moves);
+    check(moves.size() == 2 && moves[0].cold != moves[1].cold, "expected two independent swaps");
+    for (auto& swap : moves) swap.owner->apply(swap, s);
+    check(r.at(First).device[240] && r.at(First).device[241], "wrong promoted experts");
+    verify(r);
+    moves.clear();
+    r.rank_window(First, 1.f, 1.5f, moves);
+    check(moves.empty(), "decay zero retained counts");
     {
         Residency upper;
         upper.open(0, {{4, 128, 16, 32, 48}}, true);

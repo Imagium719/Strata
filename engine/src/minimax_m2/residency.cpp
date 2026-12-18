@@ -2,6 +2,7 @@
 #include "helpers.hpp"
 
 #include <stdexcept>
+#include <algorithm>
 #include <string>
 
 namespace mm2 {
@@ -259,6 +260,54 @@ int Residency::observe(int layer, const int* ids, int count, cudaStream_t stream
     if (move_peer) cold = peer;
     if (hot < 0 || cold < 0 || score(hot) < score(cold) + margin_) return 0;
 
+    return promote(layer, hot, cold, stream, move_peer ? helpers : nullptr, peer_swaps);
+}
+
+void Residency::count_window(int layer, const int* ids, int rows) {
+    auto& l = layers_.at(layer-first_);
+    if (!adaptive_ || !l.plan.resident || l.plan.resident == l.plan.count) return;
+    for (int j = 0; j < rows * Top; ++j) {
+        const int id = ids[j] - l.plan.offset;
+        if (id >= 0 && id < l.plan.count) l.usage[id] += 1.f;
+    }
+}
+
+void Residency::rank_window(int layer, float decay, float min_gain, std::vector<Candidate>& options) {
+    auto& l = layers_.at(layer-first_);
+    if (!adaptive_ || !l.plan.resident || l.plan.resident == l.plan.count) return;
+    // Same pairing as the blocking adaptive tier in generate.cpp. Two
+    // observations qualify a miss. A helper or file slot has no permanent
+    // host copy we can exchange here. Do not evict a parked row.
+    using Score = std::pair<float, int>;
+    std::array<Score, Experts> hot, cold;
+    int h = 0, c = 0;
+    for (int id = 0; id < l.plan.count; ++id) {
+        const float value = l.usage[id];
+        l.usage[id] *= decay;
+        if (l.map.device[id]) cold[c++] = {value, id};
+        else if (value >= 2 && l.map.host[id] && !l.staged[id] && !l.parked[id]) hot[h++] = {value, id};
+    }
+    const int pairs = std::min(h, c);
+    if (!pairs) return;
+    std::sort(hot.begin(), hot.begin()+h, [](auto a, auto b) { return a.first > b.first; });
+    std::partial_sort(cold.begin(), cold.begin()+pairs, cold.begin()+c,
+                      [](auto a, auto b) { return a.first < b.first; });
+    for (int i = 0; i < pairs; ++i) {
+        if (hot[i].first < cold[i].first + min_gain) break;
+        options.push_back({hot[i].first-cold[i].first, layer, hot[i].second, cold[i].second, this, l.plan.bytes});
+    }
+}
+
+void Residency::apply(const Candidate& swap, cudaStream_t stream) {
+    if (swap.owner != this) throw std::logic_error("invalid expert swap owner");
+    promote(swap.layer, swap.hot, swap.cold, stream, nullptr, nullptr);
+}
+
+int Residency::promote(int layer, int hot, int cold, cudaStream_t stream, Helpers* peer, int* peer_swaps) {
+    auto& l = layers_.at(layer-first_);
+    if (hot < 0 || hot >= l.plan.count || cold < 0 || cold >= l.plan.count ||
+        !l.map.host[hot] || l.parked[hot] || l.staged[hot] || (!peer && !l.map.device[cold]))
+        throw std::logic_error("stale expert swap");
     // Keep one spare pinned slot per blob size. Save the outgoing expert first, then
     // recycle the promoted expert's former RAM slot as the next spare. No GGUF rereads.
     size_t bytes = l.plan.bytes;
@@ -268,11 +317,11 @@ int Residency::observe(int layer, const int* ids, int count, cudaStream_t stream
         scratch.free = scratch.allocation;
     }
     auto& map = l.map;
-    if (move_peer) {
+    if (peer) {
         // The helper uses another stream. Join the primary's last read
         // before the promoted RAM allocation can be recycled.
         checked(cudaStreamSynchronize(stream));
-        helpers->swap(layer, cold+l.plan.offset, hot+l.plan.offset, scratch.free, map.host[hot], bytes);
+        peer->swap(layer, cold+l.plan.offset, hot+l.plan.offset, scratch.free, map.host[hot], bytes);
         --*peer_swaps;
         map.host[cold] = scratch.free;
         scratch.free = const_cast<unsigned char*>(map.host[hot]);

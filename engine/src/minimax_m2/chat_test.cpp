@@ -31,6 +31,7 @@ std::vector<int> parse_ids(const std::string& input, size_t) {
 struct Model {
     bool elastic = true, device_greedy = true, gpu_sampler = false;
     int picks = 0;
+    std::string calibration_info() const { return {}; }
     mm2::RequestSchedule tuning;
     std::vector<mm2::RequestSchedule> schedules;
     int sample(Sampler& sampler, std::vector<float>& row, const std::vector<int>& history, int) {

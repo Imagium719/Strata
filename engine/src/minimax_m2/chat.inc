@@ -95,6 +95,7 @@ void chat_loop(Model& model, bool serve) {
                   << " session_reuse=1 logit_bias=1 images=0 spec=" << (model.suffix ? "lookup" : "off")
                   << " batch_slots=" << (model.parallel > 1 ? model.parallel : 0)
                   << " vram_elastic=" << int(model.elastic)
+                  << model.calibration_info()
                   << " slot_read=" << (model.parallel > 1)
                   << "\nREADY " << model.stride << " stop" << std::endl;
     } else std::cout << "READY" << std::endl;
@@ -150,11 +151,12 @@ void chat_loop(Model& model, bool serve) {
             cached[n-1] == q.ids[n-1]) start = n;
         if (serve && start) std::cout << "RESUME " << start << std::endl;
         auto before = Clock::now();
-        int read = start;
+        int read = start, first_chunk = 0;
         bool yielded = false;
         struct PromptStopped {};
         auto progress = [&](int done) {
             read = start+done;
+            if (!first_chunk) first_chunk = done;
             if (!serve) return;
             const auto ms = std::chrono::duration<double, std::milli>(Clock::now()-before).count();
             std::cout << "PP " << read << " " << n << " " << ms << " " << done*1000/ms << std::endl;
@@ -278,7 +280,7 @@ void chat_loop(Model& model, bool serve) {
             std::cout << "DONE " << made << " " << n << " " << prompt_ms << " " << decode_ms << " " << reason
                       << " " << accepted << " " << offered << " " << start << " " << lookups-stats.misses << " " << lookups
                       << " " << stats.uploads - std::min(stats.uploads, stats.file_blobs) << " " << stats.file_blobs
-                      << " " << stats.file_bytes/1.e6 << " " << read-start << " " << stats.peer << " chunk=" << model.capacity
+                      << " " << stats.file_bytes/1.e6 << " " << read-start << " " << stats.peer << " chunk=" << first_chunk
                       << " experts_streamed=" << prompt_stats.uploads << std::endl;
             if (admission) std::cout << "BADM " << slot << " " << continuing << std::endl;
         } else std::cout << "END " << reason << std::endl;

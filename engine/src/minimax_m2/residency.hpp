@@ -61,6 +61,18 @@ class Residency {
     unsigned char* loading_device(int layer, int id) const { return const_cast<unsigned char*>(at(layer).device.at(id)); }
     unsigned char* loading_host(int layer, int id) const { return const_cast<unsigned char*>(at(layer).host.at(id)); }
 
+    // The window policy compares only rows sharing the same layout and
+    // layer, then ranks gains across the whole model before applying its cap.
+    struct Candidate {
+        float gain;
+        int layer, hot, cold;
+        Residency* owner;
+        size_t bytes;
+    };
+    void count_window(int layer, const int* ids, int rows);
+    void rank_window(int layer, float decay, float min_gain, std::vector<Candidate>& options);
+    void apply(const Candidate& swap, cudaStream_t stream);
+
     // Disabling adaptation freezes the current placement. For a static baseline, run it first.
     void set_adaptive(bool on) { adaptive_ = on; }
 
@@ -75,10 +87,12 @@ class Residency {
         Mapping map;
         strata::hy4_flash::ExpertHeat heat;
         std::array<unsigned char, Experts> prior{};
+        std::array<float, Experts> usage{};
         int pending = 0;
         bool bound = false;
         std::bitset<Experts> staged, parked;
     };
+    int promote(int layer, int hot, int cold, cudaStream_t stream, Helpers* peer, int* peer_swaps);
     struct FreePinned {
         void operator()(unsigned char* data) const { cudaFreeHost(data); }
     };

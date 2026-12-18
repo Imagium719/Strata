@@ -5,6 +5,7 @@
 #include "decode_graph.hpp"
 #include "decode_rows.hpp"
 #include "strata/core/serve_input.hpp"
+#include "strata/program/adapt_decay.hpp"
 #include "strata/core/expert_source.hpp"
 #include "dense.hpp"
 #ifdef MM2_EXPERT_OFFSETS
@@ -280,6 +281,12 @@ struct Model {
     ExpertProfile profile;
     void save_profile(bool closing);
     bool adaptive = false, rp_cache = false;
+    bool window_adapt = false;
+    int adapt_every = 4, adapt_swaps = 96, adapt_step = 0;
+    float adapt_decay = strata::program::kAdaptDecayDefault, adapt_min_gain = 1.5f;
+    std::vector<Residency::Candidate> proposals;
+    void adapt_window();
+    std::string calibration_info() const;
     Routes* routes = nullptr;
     // Only the optional comparison needs token-level routes, in [layer, position, rank] order.
     std::vector<Byte> trace;
@@ -1025,6 +1032,48 @@ void Model::save_profile(bool closing) {
     }
 }
 
+void Model::adapt_window() {
+    if (++adapt_step < adapt_every) return;
+    adapt_step = 0;
+    proposals.clear();
+    for (int i = 0; i < Layers; ++i) {
+        auto& c = cards[layers[i].card];
+        for (size_t j = 0; j < layers[i].groups.size(); ++j)
+            c.banks[j].rank_window(i, adapt_decay, adapt_min_gain, proposals);
+    }
+    const size_t keep = std::min(proposals.size(), size_t(adapt_swaps));
+    if (!keep) return;
+    std::stable_sort(proposals.begin(), proposals.end(), [](const auto& a, const auto& b) { return a.gain > b.gain; });
+    proposals.resize(keep);
+    std::stable_sort(proposals.begin(), proposals.end(), [](const auto& a, const auto& b) { return a.layer < b.layer; });
+    int device = n_cards - 1;
+    for (const auto& move : proposals) {
+        const int d = layers[move.layer].card;
+        if (device != d) GPU(cudaSetDevice(d));
+        device = d;
+        auto& c = cards[d];
+        move.owner->apply(move, c.stream);
+        ++c.stats.swaps;
+        c.stats.exchange += move.bytes;
+    }
+    if (device != n_cards - 1) GPU(cudaSetDevice(n_cards-1));
+}
+
+std::string Model::calibration_info() const {
+    size_t total = 0, weighted = 0;
+    for (int d = 0; d < n_cards; ++d) {
+        auto& c = cards[d];
+        const auto cold = c.host_bytes + (c.file ? c.file->total_bytes() : 0);
+        total += cold;
+        weighted += cold * c.schedule.cpu_percent;
+    }
+    std::ostringstream line;
+    line << " prefill_stages=" << n_cards << " pool_workers=" << (cpu_experts ? cpu_workers : 0)
+         << " pcie_frac=" << (total ? 1. - double(weighted) / total / 100 : 1.)
+         << " cold_bytes=" << total << " adaptive=" << int(adaptive);
+    return line.str();
+}
+
 void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, Output output, bool prompt,
                   StudyRequest* req, int first, int last, int window, const DecodeRows* group) {
     if (first < 0) {
@@ -1221,6 +1270,10 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, Outpu
         }
         int peer_swaps = helper_config.swaps();
         for (size_t j = 0; j < l.groups.size(); ++j) {
+            if (window_adapt && !prompt && !req) {
+                c.banks[j].count_window(i, selected, rows);
+                continue;
+            }
             int swaps = c.banks[j].observe(i, selected, rows, s, helpers.get(), &peer_swaps);
             c.stats.swaps += swaps;
             c.stats.exchange += swaps * l.groups[j].layout.bytes;
@@ -1240,6 +1293,7 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, Outpu
                       << " pool_gbps=" << c.schedule.pool_gbps << " cpu_pct=" << c.schedule.cpu_percent
                       << " update=" << c.schedule.updates << "\n";
     }
+    if (window_adapt && adaptive && !prompt && !req && last == Layers) adapt_window();
     if (last != Layers)
         GPU(cudaMemcpyAsync(bridge, c.x, bytes, cudaMemcpyDeviceToHost, s));
     else if (req && req->score_start >= 0) {
@@ -1539,9 +1593,9 @@ int main(int argc, char** argv) try {
     require(setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 1) == 0, "cannot set PCI order");
     // This affects only this standalone process. Honor an external override.
     require(setenv("STRATA_KQ_SPLIT", "1", 0) == 0, "cannot select K-quant kernels");
-    require(argc >= 3, "usage: strata-minimax-m2 --serve --model MODEL | MODEL --plan | --study [--kv-pool N] [--study-lanes N] [--capture-context N] [--capture-pipeline] | --chat [--context N] | N_NEW [--batch 1..1024] "
-                       "[--cpu-experts WORKERS|auto] [--pcie-frac FRAC|auto] [--cpu-prefill 1..8] [--prefill N|auto[:N]] [--prefill-pipe auto|RATIO] [--cpu-expert-kib MAX] [--cpu-expert-pct PERCENT] [--adaptive] [--rp-cache] [--vram-mib N] [--balance-layers] [--kv f16|q8_0|q4_0|k8v4] [--kv-resident TOKENS] [--cache-order FILE] [--compare] "
-                       "[--fast-projections] [--fast-attention] [--fast-experts] [--split-decode] [--decode-graph] [--route-stats NEW.csv] "
+    require(argc >= 3, "usage: strata-minimax-m2 --serve --model MODEL | MODEL --plan | --study [--kv-pool N] [--study-lanes N] [--capture-context N] [--capture-pipeline] | --chat [--context N] | N_NEW [--batch 1..8192] "
+                       "[--cpu-experts WORKERS|auto] [--pcie-frac FRAC|auto] [--cpu-prefill 1..8] [--prefill N|auto[:N]] [--prefill-pipe auto|RATIO] [--cpu-expert-kib MAX] [--cpu-expert-pct PERCENT] [--adaptive] [--adapt-every N] [--adapt-swaps N] [--adapt-decay FACTOR] [--rp-cache] [--vram-mib N] [--balance-layers] [--kv f16|q8_0|q4_0|k8v4] [--kv-resident TOKENS] [--cache-order FILE] [--compare] "
+                       "[--fast-projections] [--fast-attention] [--fast-experts] [--split-decode] [--decode-graph] [--gpu-sampler] [--route-stats NEW.csv] "
 #ifdef MM2_EXPERT_OFFSETS
                        "[--expert-offsets FILE] "
 #endif
@@ -1584,7 +1638,20 @@ int main(int argc, char** argv) try {
             model.suffix = number(value(), 3, 32);
         } else if (arg == "--lookup-max-t") {
             model.lookup_t = number(value(), 2, Lookup::MaxRows);
-        } else if (arg == "--cpu-experts") {
+        } else if (arg == "--adapt-every" || arg == "--adapt-swaps") {
+            model.window_adapt = true;
+            if (arg == "--adapt-every") model.adapt_every = number(value(), 0, 1048576);
+            else model.adapt_swaps = number(value(), 0, Layers*Experts);
+        } else if (arg == "--adapt-decay" || arg == "--adapt-min-gain") {
+            model.window_adapt = true;
+            const auto text = value();
+            size_t end = 0;
+            const double x = std::stod(text, &end);
+            require(end == text.size() && std::isfinite(x) && x >= 0 &&
+                    x <= (arg == "--adapt-decay" ? 1. : 1048576.), "invalid adaptive tier setting");
+            if (arg == "--adapt-decay") model.adapt_decay = strata::program::adapt_decay_checked(x);
+            else model.adapt_min_gain = float(x);
+        } else if (arg == "--cpu-experts" || arg == "--pool-workers") {
             const std::string workers = value();
             model.auto_workers = workers == "auto";
             if (!model.auto_workers) model.cpu_workers = number(workers, 1, 256);
@@ -1760,6 +1827,10 @@ int main(int argc, char** argv) try {
 #endif
     const char* greedy = std::getenv("STRATA_MM2_GPU_GREEDY");
     model.device_greedy = model.decode_graph && (!greedy || std::string_view(greedy) != "0");
+    if (model.window_adapt) {
+        require(model.adaptive && (chat || plan), "adaptive settings require --adaptive and chat, serve or plan");
+        if (!model.adapt_every || !model.adapt_swaps) model.adaptive = false;
+    }
     if (model.auto_prefill) {
         require((chat || plan || check_steps) && !model.study, "--prefill auto requires chat, serve or plan");
         model.capacity = std::min(model.capacity, model.stride);
