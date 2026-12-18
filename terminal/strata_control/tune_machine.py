@@ -261,6 +261,19 @@ def _round_down(value: int | None, step: int) -> int | None:
     return None if value is None else value - value % step
 
 
+def minimax_cpu_scope(cfg: dict[str, Any]) -> str:
+    """A process pinned to one socket should not reuse a whole-host tuning."""
+    try:
+        cpus = sorted(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cpus = None
+    env = cfg.get("env") or {}
+    keys = ("STRATA_POOL_CORES", "STRATA_HOST_CORE", "STRATA_AUX_CPUS", "STRATA_NUMA_POOL",
+            "STRATA_NUMA_SPLIT", "STRATA_PCIE_MIN1", "STRATA_PCIE_AUTO_SPLIT", "STRATA_PCIE_SHARE_MAX")
+    settings = {k: env.get(k, os.getenv(k)) for k in keys}
+    return stable_hash({"affinity": cpus, "env": settings})
+
+
 def hardware_identity(*, pcie: str | None = None) -> dict[str, Any]:
     """Hardware in two parts. ``hard``: a change means the stored settings may not even start (graphics card,
     memory sizes, processor). ``soft``: a change deserves a short re-check (graphics driver)."""

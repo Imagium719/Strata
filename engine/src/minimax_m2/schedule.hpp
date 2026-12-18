@@ -93,12 +93,11 @@ struct StageSchedule {
 // conservative per-stage throughput estimate. The allocation stays fixed.
 struct PromptSchedule {
     double cost = 0;
-    bool streaming = false, automatic = false;
+    bool streaming = false;
     void include(size_t host_bytes, double link_gbps, int layers, int total_layers) {
         const double transfer = link_gbps > 0 ? host_bytes / (link_gbps * 1e9) : 0;
         const double estimate = 128.0 + transfer * 600.0 * total_layers / layers;
         cost = std::max(cost, std::min(estimate, 1048576.0));
-        automatic = true;
         streaming |= host_bytes != 0;
     }
     int batch(int tokens, int cap, int stages) const {
@@ -110,7 +109,9 @@ struct PromptSchedule {
             const int64_t floor = v && *v ? std::max(0LL, std::atoll(v)) : 1024;
             return int(strata::prefill::pipeline_even_chunk(tokens, cap, floor));
         }
-        const int64_t floor = strata::prefill::pipeline_floor(automatic && !streaming && stages == 4 ? 256 : 512);
+        // Extra chunks need another pass over the cold weights only when
+        // experts stream. Let the cost rule account for the stage count.
+        const int64_t floor = strata::prefill::pipeline_floor(streaming ? 512 : 256);
         return int(strata::prefill::pipeline_chunk_for_cost(tokens, cap, stages, std::llround(cost), floor));
     }
 };
@@ -124,7 +125,8 @@ struct RequestSchedule {
         return pcie < 0 ? usual : int(std::lround((1. - pcie) * 100));
     }
     PromptSchedule prompt(PromptSchedule usual) const {
-        return pipe < 0 ? usual : PromptSchedule{pipe};
+        if (pipe >= 0) usual.cost = pipe;
+        return usual;
     }
 };
 } // namespace mm2

@@ -980,6 +980,7 @@ void Model::load(const std::string& path, bool plan) {
             c.file->predict(file_prefetch, routers);
         }
         if (c.host_bytes || c.file) {
+            pipeline.streaming = true;
             auto& policy = c.schedule;
             if (auto_cpu || auto_pipe) {
                 GPU(cudaSetDevice(d));

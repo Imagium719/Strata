@@ -75,6 +75,20 @@ class MiniMaxTuning(unittest.TestCase):
         e.facts.update(workers=8, cold_bytes=0)
         self.assertFalse(tuner._per_request_stage(e))
 
+    def test_cpu_scope(self):
+        cfg = profile("--cpu-experts", "auto")
+        machine = presets.tune_machine
+        with patch.object(machine, "hardware_identity", side_effect=lambda **kw: {"hard": {"logical": 64}}):
+            with patch.object(machine.os, "sched_getaffinity", return_value=set(range(16)), create=True):
+                first = presets.current_identity(cfg)
+            with patch.object(machine.os, "sched_getaffinity", return_value=set(range(64)), create=True):
+                whole = presets.current_identity(cfg)
+                custom = presets.current_identity({**cfg, "env": {"STRATA_POOL_CORES": "1-4"}})
+        for original in (first, custom):
+            verdict = presets.staleness({"identity": original}, whole)
+            self.assertEqual(verdict["state"], "hard")
+            self.assertTrue(any("CPU cores" in text for text in verdict["reasons"]))
+
     def test_slot_and_identity(self):
         cfg = profile("--parallel", "2")
         c = presets.choices_from_config(cfg)

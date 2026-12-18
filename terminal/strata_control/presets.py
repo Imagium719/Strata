@@ -206,7 +206,10 @@ def current_identity(cfg: dict[str, Any], *, exe: str | None = None, pcie: str |
         # Locally built engines have no release manifest.
         from strata_control import tune_history
         ident.update(backend="cuda", sha256=tune_history.file_identity(Path(engine_path), full=True)["digest"])
-    return {"hardware": tune_machine.hardware_identity(pcie=pcie),
+    hardware = tune_machine.hardware_identity(pcie=pcie)
+    if cfg.get("arch") == "minimax-m2":
+        hardware.setdefault("hard", {})["cpu_scope"] = tune_machine.minimax_cpu_scope(cfg)
+    return {"hardware": hardware,
             "engine": ident,
             "model": tune_machine.model_identity([first]) if first and Path(first).is_file() else {},
             "memory_policy": memory_policy(cfg)}
@@ -225,6 +228,8 @@ def staleness(preset: dict[str, Any], now: dict[str, Any], *, today: float | Non
             hard.append("the graphics card changed")
         if oh.get("cpu") != nh.get("cpu") or oh.get("logical") != nh.get("logical"):
             hard.append("the processor changed")
+        if oh.get("cpu_scope") != nh.get("cpu_scope"):
+            hard.append("the available CPU cores or expert scheduling settings changed")
         a, b = oh.get("ram_gib"), nh.get("ram_gib")
         if a and b and abs(a - b) / max(a, b) > 0.10:
             hard.append("the amount of memory changed")

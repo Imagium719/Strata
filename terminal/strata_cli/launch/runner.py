@@ -3053,6 +3053,8 @@ class Runner:
     def tuning_applies(self) -> bool:
         """The launch can run "strata tune auto" for this model: the standard engines and the Qwen4 GGUF builds (UD-IQ3_XXS ...; the same tune works on their profile).
         Not Hy4-Flash, Inkling-2-Mini, Ling or the Qwen4 .strata builds: they have no tuning settings."""
+        if self.s.family == "minimax-m2":
+            return True
         if S.is_hy4_gguf(self.s):
             return False
         if self.is_qwen4():
@@ -3070,14 +3072,16 @@ class Runner:
             return
         from strata_control import presets
         if not self.retune:
-            if s.tuned_preset:
+            # A MiniMax preset id alone does not say whether the same devices
+            # and CPU allocation are in use. Check its active slot below.
+            if s.tuned_preset and s.family != "minimax-m2":
                 try:
                     presets.find(s.tuned_preset)
                     self.emit("tune", "This preset is already tuned for this computer. Add --retune to measure again.", 100)
                     return
                 except presets.PresetError:
                     pass
-            elif s.tuned_at:                                 # measured before: the standard settings were already the fastest, nothing was saved
+            elif s.tuned_at and s.family != "minimax-m2":    # measured before: the standard settings were already the fastest, nothing was saved
                 self.emit("tune", f"Already tuned on {s.tuned_at}: this computer runs best with the standard settings. Nothing to do; add --retune to measure again.", 100)
                 return
             stored = self.stored_tuning()

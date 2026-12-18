@@ -68,6 +68,13 @@ int main() {
     unsetenv("STRATA_PREFILL_PIPE_FLOOR");
     RequestSchedule tuning;
     assert(tuning.percent(45) == 45 && tuning.prompt(resident).batch(409, 1024, 4) == 256);
+    tuning.pipe = 128;
+    // At two stages and 409 tokens the predicted gain is below 3%.
+    assert(tuning.prompt(resident).batch(409, 1024, 2) == 1024);
+    for (int stages = 2; stages <= 6; ++stages) {
+        assert(tuning.prompt(resident).batch(480, 1024, stages) == 256);
+        assert(tuning.prompt(partial).batch(480, 1024, stages) == 1024);
+    }
     tuning = {0., .25};
     assert(tuning.percent(45) == 75 && tuning.prompt(resident).batch(409, 1024, 4) == 1024);
     setenv("STRATA_PREFILL_STREAM_MIN", "256", 1);

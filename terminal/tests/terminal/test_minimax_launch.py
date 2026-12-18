@@ -189,6 +189,7 @@ class MiniMaxLaunch(unittest.TestCase):
                                     model_path=str(self.root), engine_path=sys.executable, parallel=2,
                                     extra={"--idle-unload": "120", "--suffix-draft": "4"}, thinking="off")
         r = runner.Runner(s, catalog=self.cat)
+        self.assertTrue(r.tuning_applies())
         with mock.patch.object(r, "ensure_engine", side_effect=AssertionError("component engine")):
             r.run(start=False)
         profile, _ = profiles.load("launch-my-minimax")
