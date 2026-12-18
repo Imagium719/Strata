@@ -1832,6 +1832,44 @@ bool ExpertSource::copy_blobs(const int32_t* layers, const int32_t* experts, uin
 bool FileExpertSource::open_gguf(std::string& err) {
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (!check_experts_gguf(gguf_, lay, err)) { err = "FileExpertSource: " + err; return false; }
+    std::vector<RoleRow> rows((size_t) n_layers_);
+    for (size_t l = 0; l < rows.size(); ++l) {
+        const auto& fm = lay.fmt[l];
+        const uint64_t per[3] = {fm.up_off, fm.up_off, lay.bytes[l] - fm.down_off};
+        for (size_t r = 0; r < 3; ++r) rows[l][r] = {lay.gguf_off[3*l+r], per[r]};
+    }
+    return map_gguf_roles(rows, lay.gguf_file, err);
+}
+
+bool FileExpertSource::open_sparse_gguf(const std::string& path, const std::vector<RoleRow>& rows, std::string& err) {
+    close();
+    if (path.empty() || rows.empty() || rows.size() > (size_t) std::numeric_limits<int32_t>::max()) {
+        err = "FileExpertSource: invalid sparse expert directory";
+        return false;
+    }
+    uint64_t total = 0;
+    for (const auto& row : rows) {
+        uint64_t start = total;
+        for (const auto& role : row) {
+            if (!role.bytes || role.bytes > std::numeric_limits<size_t>::max() - total) {
+                err = "FileExpertSource: empty or oversized role";
+                close();
+                return false;
+            }
+            total += role.bytes;
+        }
+        layer_offsets_.push_back(start);
+        layer_blob_bytes_.push_back(total - start);
+    }
+    gguf_ = path;
+    n_layers_ = blobs_ = (int64_t) rows.size();
+    n_expert_ = 1;
+    if (!map_gguf_roles(rows, {}, err)) { close(); return false; }
+    return true;
+}
+
+bool FileExpertSource::map_gguf_roles(const std::vector<RoleRow>& rows, const std::vector<std::string>& filenames,
+                                      std::string& err) {
     const size_t cut = gguf_.find_last_of("/\\");
     const std::string dir = cut == std::string::npos ? std::string() : gguf_.substr(0, cut + 1);
     std::map<std::string, size_t> index;
@@ -1839,12 +1877,9 @@ bool FileExpertSource::open_gguf(std::string& err) {
     role_bytes_.assign((size_t) (3 * n_layers_), 0);
     role_file_.assign((size_t) (3 * n_layers_), 0);
     for (int64_t l = 0; l < n_layers_; ++l) {
-        const auto& fm = lay.fmt[(size_t) l];
-        const uint64_t per[3] = {fm.up_off, fm.up_off, lay.bytes[(size_t) l] - fm.down_off};
         for (int r = 0; r < 3; ++r) {
             const size_t i = (size_t) (3 * l + r);
-            const std::string path = lay.gguf_file.size() > i && !lay.gguf_file[i].empty() ? dir + lay.gguf_file[i]
-                                                                                            : gguf_;
+            const std::string path = filenames.size() > i && !filenames[i].empty() ? dir + filenames[i] : gguf_;
             auto it = index.find(path);
             if (it == index.end()) {
                 Map m;
@@ -1893,13 +1928,14 @@ bool FileExpertSource::open_gguf(std::string& err) {
             }
             const Map& m = maps_[it->second];
             role_file_[i] = (int) it->second;
-            const uint64_t at = lay.gguf_off[i], bytes = per[r] * (uint64_t) n_expert_;
-            if (at > m.bytes || bytes > m.bytes - at) {   // check_experts_gguf proved it; the mapping must agree
+            const auto& role = rows[(size_t) l][r];
+            const uint64_t at = role.offset;
+            if (at > m.bytes || role.bytes > (m.bytes - at) / (uint64_t) n_expert_) {
                 err = "FileExpertSource: an expert span runs past the end of " + path;
                 return false;
             }
             role_ptr_[i] = m.base + (size_t) at;
-            role_bytes_[i] = per[r];
+            role_bytes_[i] = role.bytes;
         }
     }
     base_ = maps_.front().base;       // "opened"; mapped_blob answers nullptr in this mode

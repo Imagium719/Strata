@@ -73,14 +73,23 @@ void Residency::open(int first, const std::vector<Plan>& plans, bool adaptive, b
     }
 }
 
-void Residency::bind_host(int layer, unsigned char* base) {
+void Residency::bind_host(int layer, unsigned char* base, std::span<unsigned char* const> staging) {
     auto& l = layers_.at(layer - first_);
-    if (l.bound || (!base && l.plan.resident != l.plan.count))
+    if (l.bound || (!staging.empty() && staging.size() != size_t(l.plan.count)))
         throw std::invalid_argument("invalid M2 host complement");
     size_t next = 0;
-    for (int id = 0; id < l.plan.count; ++id)
-        if (!l.map.device[id]) l.map.host[id] = base + next++ * l.plan.bytes;
-    if (next != size_t(l.plan.count - l.plan.resident)) throw std::logic_error("invalid M2 complement");
+    for (int id = 0; id < l.plan.count; ++id) {
+        if (!staging.empty() && staging[id]) {
+            if (l.map.device[id]) throw std::invalid_argument("staged expert overlaps a GPU slot");
+            l.map.host[id] = staging[id];
+            l.staged.set(id);
+        } else if (!l.map.device[id]) {
+            if (!base) throw std::invalid_argument("missing M2 host complement");
+            l.map.host[id] = base + next++ * l.plan.bytes;
+        }
+    }
+    if (next + l.staged.count() != size_t(l.plan.count - l.plan.resident))
+        throw std::logic_error("invalid M2 complement");
     l.bound = true;
 }
 
@@ -109,11 +118,13 @@ int Residency::observe(int layer, const int* ids, int count, cudaStream_t stream
     for (int id = 0; id < l.plan.count; ++id) {
         if (l.map.device[id]) {
             if (cold < 0 || score(id) < score(cold)) cold = id;
-        } else if (hot < 0 || score(id) > score(hot)) {
+        } else if (!l.staged[id] && (hot < 0 || score(id) > score(hot))) {
             hot = id;
         }
     }
-    if (score(hot) < score(cold) + margin_) return 0;
+    // A file-tier pointer belongs to a staging buffer shared by all layers.
+    // It cannot be swapped into the permanent host complement.
+    if (hot < 0 || cold < 0 || score(hot) < score(cold) + margin_) return 0;
 
     // Keep one spare pinned slot per blob size. Save the outgoing expert first, then
     // recycle the promoted expert's former RAM slot as the next spare. No GGUF rereads.

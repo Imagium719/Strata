@@ -6,7 +6,7 @@ if(NOT CMAKE_CUDA_ARCHITECTURES MATCHES "^[0-9]+$" OR CMAKE_CUDA_ARCHITECTURES L
   message(FATAL_ERROR "Choose one numeric CUDA architecture for MiniMax M2, e.g. -DCMAKE_CUDA_ARCHITECTURES=75")
 endif()
 find_package(Threads REQUIRED)
-add_library(strata_minimax_m2 STATIC batch_moe.cpp kv_storage.cpp sessions.cpp cpu_experts.cpp decode_graph.cu residency.cpp dense.cu expert_mma.cu ops.cu
+add_library(strata_minimax_m2 STATIC batch_moe.cpp file_tier.cpp kv_storage.cpp sessions.cpp cpu_experts.cpp decode_graph.cu residency.cpp dense.cu expert_mma.cu ops.cu
   ../ling32/ling32_layers.cu
   # M2's calibration and reference runs use precise division, square root
   # and trigonometry here. The parent kernel target enables fast math.
@@ -35,7 +35,7 @@ target_link_libraries(strata-minimax-m2-probe PRIVATE strata_minimax_m2)
 
 if(STRATA_BUILD_TESTS)
   set(STRATA_M2_TEST_GGUF "" CACHE FILEPATH "Optional first shard of MiniMax M2.7 UD-Q4_K_M for the dense test")
-  set(tests schedule sessions sampler layer_split serve_input chat attention kv8 kv4 kv_storage fast_attention residency batch_moe decode_graph expert_mma)
+  set(tests schedule file_tier sessions sampler layer_split serve_input chat attention kv8 kv4 kv_storage fast_attention residency batch_moe decode_graph expert_mma)
   if(STRATA_M2_TEST_GGUF)
     list(APPEND tests dense)
     set(dense_args "${STRATA_M2_TEST_GGUF}")

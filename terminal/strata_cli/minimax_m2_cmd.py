@@ -21,6 +21,8 @@ def add_parser(sp):
     p.add_argument("--kv-resident", type=int, metavar="TOKENS",
                    help="VRAM budget for KV in equivalent tokens. Stream whole layers beyond it from RAM")
     p.add_argument("--prefill-batch", type=int, default=1024, help="tokens per prompt chunk")
+    p.add_argument("--host-expert-mib", type=int, help="pinned expert budget, read colder weights from the RP file")
+    p.add_argument("--file-prefetch", type=int, metavar="K", help="use next-layer router lookahead for K experts")
     p.add_argument("--vram-mib", type=int, help="optional per-card VRAM cap")
     p.add_argument("--decode-graph", action="store_true",
                    help="use CUDA graphs to run resident experts while the CPU handles misses")
@@ -126,6 +128,14 @@ def config(a):
         if a.prefill_pipe != "auto" and not 1 <= a.prefill_pipe <= 1048576:
             raise ValueError("--prefill-pipe expects auto or 1..1048576")
         args.extend(["--prefill-pipe", str(a.prefill_pipe)])
+    if a.host_expert_mib is not None:
+        if not 0 <= a.host_expert_mib <= 1048576:
+            raise ValueError("--host-expert-mib expects 0..1048576 MiB")
+        args.extend(["--host-expert-mib", str(a.host_expert_mib)])
+    if a.file_prefetch is not None:
+        if a.host_expert_mib is None or not 0 <= a.file_prefetch <= 256:
+            raise ValueError("--file-prefetch needs --host-expert-mib and 0..256 experts")
+        args.extend(["--file-prefetch", str(a.file_prefetch)])
     if a.vram_mib is not None:
         args.extend(["--vram-mib", str(a.vram_mib)])
     for name, upper, default in (("mib", 1048576, 0), ("slots", 4096, 4), ("min-tokens", 65536, 0),

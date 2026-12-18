@@ -7,6 +7,8 @@
 #include <array>
 #include <cstddef>
 #include <map>
+#include <bitset>
+#include <span>
 #include <vector>
 
 namespace mm2 {
@@ -29,7 +31,7 @@ class Residency {
     ~Residency();
     void open(int first, const std::vector<Plan>& plans, bool adaptive, bool rp_cache = false);
     // The caller owns the pinned complements until the end of inference.
-    void bind_host(int layer, unsigned char* base);
+    void bind_host(int layer, unsigned char* base, std::span<unsigned char* const> staging = {});
     const Mapping& at(int layer) const { return layers_.at(layer - first_).map; }
     unsigned char* loading_device(int layer, int id) const { return const_cast<unsigned char*>(at(layer).device.at(id)); }
     unsigned char* loading_host(int layer, int id) const { return const_cast<unsigned char*>(at(layer).host.at(id)); }
@@ -49,6 +51,7 @@ class Residency {
         std::array<unsigned char, Experts> prior{};
         int pending = 0;
         bool bound = false;
+        std::bitset<Experts> staged;
     };
     struct Scratch {
         unsigned char* allocation = nullptr;

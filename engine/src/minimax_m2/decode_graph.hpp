@@ -28,7 +28,8 @@ class DecodeGraph {
     // only at capture, so it must read the current position from the device.
     // Placement may change between calls. Each group's format and size stay fixed.
     BatchMoe::Stats run(int layer, bool tiled, std::span<const BatchMoe::Range> ranges, int* selected,
-                        cudaStream_t stream, CpuExperts* cpu, const std::function<void()>& project);
+                        cudaStream_t stream, CpuExperts* cpu, const std::function<void()>& project,
+                        const std::function<void()>& ready = {});
 
     // This layer must stay entirely on the GPU at fixed addresses. Graphs
     // capture the projection through routing, all experts, and the residual.

@@ -33,7 +33,7 @@ struct Model {
     int suffix = 0, lookup_t = 4, active_slot = 0, parallel = 1;
     std::unique_ptr<CpuExperts> cpu_experts;
     std::unique_ptr<mm2::Sessions> sessions;
-    struct Stats { size_t misses = 0, bytes = 0, exchange = 0, uploads = 0, cpu = 0; };
+    struct Stats { size_t misses = 0, bytes = 0, exchange = 0, uploads = 0, cpu = 0, file_blobs = 0, file_bytes = 0; };
     Stats take_stats() { return {}; }
     std::vector<std::pair<int, int>> chunks;
 

@@ -10,6 +10,8 @@
 #endif
 #include "layer_split.hpp"
 #include "lookup.hpp"
+#include "file_tier.hpp"
+#include <bitset>
 #include "kv_storage.hpp"
 #include "ling32_kernels.hpp"
 #include "ops.hpp"
@@ -104,6 +106,8 @@ struct ExpertGroup {
     int count = 0, resident = 0;
     Byte* host = nullptr;
     std::vector<int> initial;
+    FileTier::Triplet offsets{}, sizes{};
+    std::bitset<Experts> file;
 };
 
 struct Layer {
@@ -119,10 +123,13 @@ struct Layer {
     float* f32(const std::string& name) const { return reinterpret_cast<float*>(weights.at(name)); }
 };
 
-// One process owns all allocations until exit. Never map a file into the decode path.
+// Count physical reads separately from cache lookups (a prompt may reuse a blob).
 struct Counters {
     size_t misses = 0, uploads = 0, bytes = 0, swaps = 0, exchange = 0, cpu = 0;
+    size_t file_blobs = 0, file_bytes = 0;
     void merge(const Counters& v) {
+        file_blobs += v.file_blobs;
+        file_bytes += v.file_bytes;
         misses += v.misses;
         uploads += v.uploads;
         bytes += v.bytes;
@@ -140,6 +147,7 @@ struct Card {
     StageSchedule schedule;
     KvPlacement placement;
     std::unique_ptr<CpuExperts> prompt_cpu;
+    std::unique_ptr<FileTier> file;
     Counters stats;
     std::vector<int> selected;
     std::vector<float> gates;
@@ -228,7 +236,8 @@ struct Model {
     int suffix = 0, lookup_t = Lookup::MaxRows;
     int parallel = 1, active_slot = 0;
     int outputs() const { return std::max(parallel, suffix ? lookup_t : 1); }
-    size_t vram_cap = 0;
+    size_t vram_cap = 0, host_cap = size_t(-1);
+    int file_prefetch = 0;
     int cpu_workers = 0, cpu_percent = 0, cpu_prefill = 0;
     bool auto_workers = false, auto_cpu = false;
     double pcie_fraction = -1;
@@ -329,6 +338,8 @@ void Model::load(const std::string& path, bool plan) {
     const uint64_t ne = count_experts;
     std::vector<std::string> suffixes{"_exps.weight"};
     require(!session_config.files || mixed, "session files require a single M2 RP pack");
+    require(host_cap == size_t(-1) || (mixed && file.size() == 1 && !cache_order.empty() &&
+                !study && tensor_map.empty()), "file tier needs a single RP pack with --cache-order");
     require(!cpu_workers || mixed, "CPU decode requires an M2 RP pack");
     if (mixed) {
         for (int j = 1; j <= BatchMoe::MaxGroups - 2; ++j) {
@@ -444,7 +455,14 @@ void Model::load(const std::string& path, bool plan) {
                 add(d, block(i, g), gu, {Hidden, channels, n}, i, 0, 0, j);
                 add(d, block(i, u), gu, {Hidden, channels, n}, i, layout.up_off, 0, j);
                 add(d, block(i, w), down, {channels, Hidden, n}, i, layout.down_off, 0, j);
-                require(dir.at(block(i, g)).bytes == n * layout.up_off &&
+                int role = 0;
+                for (const auto& key : {g, u, w}) {
+                    const auto& t = dir.at(block(i, key));
+                    group.offsets[role] = file.shard(t.shard).data_start() + t.info->offset;
+                    group.sizes[role++] = t.bytes / n;
+                }
+                require(group.sizes[0] == group.sizes[1] && layout.down_off == layout.up_off * 2 &&
+                            dir.at(block(i, g)).bytes == n * layout.up_off &&
                             dir.at(block(i, w)).bytes == n * (layout.bytes - layout.down_off),
                         "inconsistent GGUF and CUDA row geometry");
             }
@@ -588,13 +606,52 @@ void Model::load(const std::string& path, bool plan) {
         if (resident_graph && !c.host_bytes && count_experts == Experts)
             std::cerr << "GPU " << d << " uses GPU-only expert routing for single-token decode\n";
         std::cerr << "GPU " << d << " layers [" << cuts[d] << "," << cuts[d + 1] << ") slots " << c.slots
-                  << " GPU weights+KV " << double(c.gpu_bytes + c.fixed) / GiB << " GiB, CPU "
+                  << " GPU weights+KV " << double(c.gpu_bytes + c.fixed) / GiB << " GiB, outside cache "
                   << double(c.host_bytes) / GiB << " GiB\n";
         if (const char* report = std::getenv("STRATA_MM2_CACHE_REPORT"); report && std::string_view(report) == "1")
             std::cerr << "expert_plan gpu=" << d << " first=" << cuts[d] << " end=" << cuts[d + 1]
                       << " budget=" << budgets[d] << " bytes=" << c.gpu_bytes << " slots=" << c.slots << "\n";
     }
-    const auto free_host = available(), minimum = host + host_kv + Readers * ReadSize + 4 * GiB;
+    size_t file_buffers = 0;
+    if (host > host_cap) {
+        size_t used = 0;
+        // One global order and one global RAM cap. Two stages need not own
+        // equal amounts of hot data, especially with unequal expert widths.
+        for (auto [i, e] : priority) {
+            auto& l = layers[i];
+            const int d = l.card;
+            auto& c = cards[d];
+            int id = e;
+            for (auto& g : l.groups) {
+                if (id >= g.count) { id -= g.count; continue; }
+                if (std::find(g.initial.begin(), g.initial.end(), id) != g.initial.end()) break;
+                if (g.layout.bytes <= host_cap - used) {
+                    used += g.layout.bytes;
+                    break;
+                }
+                if (!c.file) c.file = std::make_unique<FileTier>(cuts[d], cuts[d+1]);
+                auto offsets = g.offsets;
+                for (int j = 0; j < 3; ++j) offsets[j] += id * g.sizes[j];
+                c.file->add(i, e, offsets, g.sizes);
+                g.file.set(id);
+                break;
+            }
+        }
+        for (int d = 0; d < n_cards; ++d) {
+            auto& c = cards[d];
+            if (!c.file) continue;
+            const auto bytes = c.file->total_bytes();
+            host -= bytes;
+            c.host_bytes -= bytes;
+            file_buffers += c.file->staging_bytes();
+            if (file_prefetch)
+                file_buffers += size_t(cuts[d+1]-cuts[d])*Experts*Hidden*sizeof(uint16_t) + Top*Hidden*sizeof(float);
+            std::cerr << "file_tier gpu=" << d << " file_bytes=" << bytes << " pinned_experts=" << c.host_bytes
+                      << " staging_bytes=" << c.file->staging_bytes() << " prefetch=" << file_prefetch << "\n";
+        }
+        require(host == used && host <= host_cap, "invalid RAM/file split");
+    }
+    const auto free_host = available(), minimum = host + file_buffers + host_kv + Readers * ReadSize + 4 * GiB;
     std::cerr << "Need " << double(host) / GiB << " GiB for host experts, available " << double(free_host) / GiB
               << " GiB\n";
     if (plan) {
@@ -608,6 +665,7 @@ void Model::load(const std::string& path, bool plan) {
     for (int d = 0; d < n_cards; ++d) {
         GPU(cudaSetDevice(d));
         auto& c = cards[d];
+        if (c.file) c.file->open(path);
         std::vector<Residency::Plan> plans[BatchMoe::MaxGroups];
         for (int i = cuts[d]; i < cuts[d + 1]; i++) {
             int offset = 0;
@@ -662,18 +720,24 @@ void Model::load(const std::string& path, bool plan) {
     for (int i = 0; i < Layers; i++) {
         auto& l = layers[i];
         GPU(cudaSetDevice(l.card));
-        auto pin = [&](Residency& residency, Byte*& address, size_t bytes) {
-            require(available() > bytes + 3 * GiB, "low RAM before pinning expert buffer");
-            if (bytes) GPU(cudaMallocHost(&address, bytes));
-            residency.bind_host(i, address);
-        };
+        int first_id = 0;
         // Ranges refer to stable layouts and maps. A cache exchange updates
         // individual entries in the maps without moving the maps themselves.
         for (int j = 0; j < group_count; ++j) {
             auto& bank = cards[l.card].banks[j];
             auto& group = l.groups[j];
             l.fully_resident &= group.count == group.resident;
-            pin(bank, group.host, (group.count - group.resident) * group.layout.bytes);
+            const size_t bytes = (group.count - group.resident - group.file.count()) * group.layout.bytes;
+            require(available() > bytes + 3 * GiB, "low RAM before pinning expert buffer");
+            if (bytes) GPU(cudaMallocHost(&group.host, bytes));
+            std::vector<Byte*> staging;
+            if (group.file.any()) {
+                staging.resize(group.count);
+                for (int id = 0; id < group.count; ++id)
+                    if (group.file[id]) staging[id] = cards[l.card].file->staging(i, first_id+id);
+            }
+            bank.bind_host(i, group.host, staging);
+            first_id += group.count;
             const auto& map = bank.at(i);
             l.ranges.push_back({group.layout, map.device, map.host, group.count});
         }
@@ -701,6 +765,7 @@ void Model::load(const std::string& path, bool plan) {
             auto& bank = c.banks[t->group];
             for (size_t b = 0; b < n; b += width) {
                 int id = (p + b) / width;
+                if (layers[t->layer].groups[t->group].file[id]) continue;
                 auto gpu = bank.loading_device(t->layer, id);
                 if (gpu)
                     GPU(cudaMemcpyAsync(gpu + t->role_offset, buffer + b, width, cudaMemcpyHostToDevice, c.stream));
@@ -725,8 +790,19 @@ void Model::load(const std::string& path, bool plan) {
         auto* file_part = &file.shard(t->shard);
         size_t width = t->layer < 0 ? 1 : t->bytes / t->info->shape.back();
         for (size_t p = 0; p < t->bytes;) {
-            if (reads.size() == Readers) consume();
             size_t n = std::min(t->bytes - p, ReadSize / width * width);
+            if (t->layer >= 0) {
+                const auto& skipped = layers[t->layer].groups[t->group].file;
+                if (skipped.any()) {
+                    // Skip contiguous file-tier runs. No cold weight is
+                    // needed to bring up the engine.
+                    if (skipped[p/width]) { p += width; continue; }
+                    size_t end = p + width;
+                    while (end < p+n && !skipped[end/width]) end += width;
+                    n = end-p;
+                }
+            }
+            if (reads.size() == Readers) consume();
             require(n > 0, "tensor chunk exceeds loader buffer");
             auto* buffer = buffers + (turn++ % Readers) * ReadSize;
             size_t offset = file_part->data_start() + t->info->offset + p;
@@ -741,7 +817,13 @@ void Model::load(const std::string& path, bool plan) {
         consume();
     for (int d = 0; d < n_cards; ++d) {
         auto& c = cards[d];
-        if (c.host_bytes) {
+        if (c.file && file_prefetch) {
+            GPU(cudaSetDevice(d));
+            std::vector<float*> routers;
+            for (int i = cuts[d]; i < cuts[d+1]; ++i) routers.push_back(layers[i].f32("ffn_gate_inp.weight"));
+            c.file->predict(file_prefetch, routers);
+        }
+        if (c.host_bytes || c.file) {
             auto& policy = c.schedule;
             if (auto_cpu || auto_pipe) {
                 GPU(cudaSetDevice(d));
@@ -754,7 +836,7 @@ void Model::load(const std::string& path, bool plan) {
                 std::cerr << "schedule gpu=" << d << " link_gbps=" << policy.link_gbps
                           << " cpu_pct=" << policy.cpu_percent << " tuning=" << policy.tuning << "\n";
         }
-        if (auto_pipe) pipeline.include(c.host_bytes, c.schedule.link_gbps, cuts[d+1]-cuts[d], Layers);
+        if (auto_pipe) pipeline.include(c.host_bytes + (c.file ? c.file->total_bytes() : 0), c.schedule.link_gbps, cuts[d+1]-cuts[d], Layers);
     }
     GPU(cudaFreeHost(buffers));
     // Dense router and top-k kernels still use 256 lanes. Padded rows have no
@@ -870,6 +952,7 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
             rms(c.x, "ffn_norm.weight", c.norm, Hidden);
             if (req && req->capture_length && req->score_start < 0)
                 req->capture(i, pos, rows, c.norm, s);
+            if (c.file) c.file->stage_input(c.norm, rows, s);
             dense_gate(c.norm, l.f32("ffn_gate_inp.weight"), c.logits, rows, s);
             strata::ling32::gpu::alflb_route(c.logits, nullptr, l.f32("exp_probs_b.bias"), Experts, 1, 1, Top, 1.f, true,
                                              c.ids, c.weights, rows, s);
@@ -883,8 +966,14 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
         }
         int* selected = c.selected.data();
         BatchMoe::Stats stats;
+        auto fetch_experts = [&] {
+            auto file = c.file->load(i, selected, rows);
+            c.stats.file_blobs += file.blobs;
+            c.stats.file_bytes += file.bytes;
+        };
         if (graph) {
-            stats = c.graph.run(i, tiled, l.ranges, selected, s, cpu, project);
+            if (c.file) stats = c.graph.run(i, tiled, l.ranges, selected, s, cpu, project, fetch_experts);
+            else stats = c.graph.run(i, tiled, l.ranges, selected, s, cpu, project);
         } else {
             project();
             if (cpu) cpu->stage_input(c.norm, s, rows);
@@ -892,6 +981,7 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
             if (routes || (req && req->wants_routes()))
                 GPU(cudaMemcpyAsync(c.gates.data(), c.weights, rows * Top * sizeof(float), cudaMemcpyDeviceToHost, s));
             GPU(cudaStreamSynchronize(s));
+            if (c.file) fetch_experts();
         }
         if (!group) plane.commit(mode, stride, base + pos, rows);
         if (count_experts < Experts)
@@ -1304,6 +1394,10 @@ int main(int argc, char** argv) try {
             model.fast_experts = true;
         } else if (arg == "--fast-attention") {
             model.fast_attention = true;
+        } else if (arg == "--host-expert-mib") {
+            model.host_cap = MiB * number(value(), 0, 1048576);
+        } else if (arg == "--file-prefetch") {
+            model.file_prefetch = number(value(), 0, Experts);
         } else if (arg == "--vram-mib") {
             model.vram_cap = MiB * number(value(), 1024, 1048576);
         } else if (arg == "--context") {
@@ -1383,6 +1477,7 @@ int main(int argc, char** argv) try {
             "--capture-pipeline requires --capture-context covering the pool and a batch up to 256");
     // Keep all layers' KV live so every chunk can pass to the next card immediately.
     if (model.capture_pipeline) model.stride = model.capture_context;
+    require(!model.file_prefetch || model.host_cap != size_t(-1), "--file-prefetch needs --host-expert-mib");
     require(!model.session_config.files || model.parallel == 1,
             "session files require a single slot");
     require(!model.session_config.enabled() || serve || plan, "conversation cache requires --serve or --plan");
@@ -1428,7 +1523,8 @@ int main(int argc, char** argv) try {
         std::cerr << "CPU decode workers=" << model.cpu_workers << " max_expert_bytes="
                   << model.cpu_limit << " prefill_limit=" << model.cpu_prefill << "\n";
     }
-    std::cerr << "GGUF files closed. Starting inference.\n";
+    if (model.host_cap == size_t(-1)) std::cerr << "GGUF files closed. Starting inference.\n";
+    else std::cerr << "Loader finished. File-tier weights stay mapped during inference.\n";
     if (chat) {
         require(!serve || model.eos == 200020, "M2.7 server expects EOS 200020");
         chat_loop(model, serve);

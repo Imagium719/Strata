@@ -5,16 +5,6 @@
 #include <math_constants.h>
 #include <type_traits>
 
-// This standalone target has no speculative verification or dependent launches.
-namespace strata::kernels {
-bool pdl_supported() { return false; }
-bool& pdl_scope() {
-    static thread_local bool enabled = false;
-    return enabled;
-}
-bool pdl_launch_ok(const void*, cudaStream_t) { return false; }
-} // namespace strata::kernels
-
 namespace mm2 {
 namespace {
 constexpr int Threads = 256;

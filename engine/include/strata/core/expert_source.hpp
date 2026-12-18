@@ -794,6 +794,12 @@ public:
     bool open(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err);
     /// CS-T: the --native shard (native_experts.txt names the other files beside it); see `open`.
     void set_gguf(const std::string& native) { gguf_ = native; }
+    // Mixed-width models describe three independent, absolute byte ranges
+    // per cold expert. Each row is addressed as (row, 0) for copy_blobs
+    // and warm. This does not install a process-wide CPU expert layout.
+    struct RoleSpan { uint64_t offset = 0, bytes = 0; };
+    using RoleRow = std::array<RoleSpan, 3>;
+    bool open_sparse_gguf(const std::string& path, const std::vector<RoleRow>& rows, std::string& err);
     /// STRATA_NUMA_SPLIT: files the engine read at start outside this source (the pack's dense.bin, the MTP head),
     /// whose cached pages the placement's drop gives back too.  Set BEFORE `pin_cache_complement`.
     void set_extra_drop_files(std::vector<std::string> paths) { extra_drop_files_ = std::move(paths); }
@@ -1091,6 +1097,8 @@ private:
     /// The blob's bytes from the mapped file(s) - experts.bin, or the three GGUF role slices - into `dst`.
     bool copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const;
     bool open_gguf(std::string& err);
+    bool map_gguf_roles(const std::vector<RoleRow>& rows, const std::vector<std::string>& filenames,
+                        std::string& err);
     const uint8_t* staged_blob(int64_t layer, int64_t expert);
     bool claim_stage(int64_t key, size_t& v, bool& fill, bool ahead = false);
     bool fill_stage(size_t v, int64_t layer, int64_t expert, uint8_t* dst);

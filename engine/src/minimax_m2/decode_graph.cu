@@ -228,7 +228,8 @@ void DecodeGraph::init(const Buffers& buffers) {
 }
 
 BatchMoe::Stats DecodeGraph::run(int layer, bool tiled, std::span<const Range> ranges, int* selected,
-                                 cudaStream_t stream, CpuExperts* cpu, const std::function<void()>& project) {
+                                 cudaStream_t stream, CpuExperts* cpu, const std::function<void()>& project,
+                                 const std::function<void()>& ready) {
     if (!impl_ || !selected || !stream || layer < 0 || layer >= Layers || ranges.empty() ||
         ranges.size() > BatchMoe::MaxGroups) throw std::invalid_argument("invalid decode graph arguments");
     auto& p = *impl_;
@@ -253,6 +254,7 @@ BatchMoe::Stats DecodeGraph::run(int layer, bool tiled, std::span<const Range> r
     if (!dense.launch(stream, error) || !l.resident.launch(stream, error)) throw std::runtime_error(error);
     if (!dense.wait_ms(30000)) throw std::runtime_error("decode graph route timed out or failed");
     std::copy_n(p.host->ids, Top, selected);
+    if (ready) ready();
     return p.misses(ranges, groups, stream, cpu);
 }
 

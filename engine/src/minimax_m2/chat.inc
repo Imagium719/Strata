@@ -224,6 +224,9 @@ void chat_loop(Model& model, bool serve) {
                   << " decode_bytes=" << stats.bytes << " decode_swaps=" << stats.exchange;
         if (lookup) std::cerr << " drafts_accepted=" << accepted << " drafts_offered=" << offered
                               << " verified=" << verified;
+        if (stats.file_blobs || prompt_stats.file_blobs)
+            std::cerr << " prompt_file_blobs=" << prompt_stats.file_blobs << " prompt_file_bytes=" << prompt_stats.file_bytes
+                      << " decode_file_blobs=" << stats.file_blobs << " decode_file_bytes=" << stats.file_bytes;
         if (prompt_stats.cpu) std::cerr << " prompt_cpu=" << prompt_stats.cpu;
         if (stats.cpu) std::cerr << " decode_cpu=" << stats.cpu << " decode_cpu_result_bytes="
                                  << stats.cpu*Hidden*sizeof(float);
@@ -234,8 +237,9 @@ void chat_loop(Model& model, bool serve) {
             // All rows actually computed, including the tail of a rejected window.
             const size_t lookups = size_t(verified)*Top*Layers;
             std::cout << "DONE " << made << " " << n << " " << prompt_ms << " " << decode_ms << " " << reason
-                      << " " << accepted << " " << offered << " " << start << " " << lookups-stats.misses << " " << lookups << " " << stats.uploads
-                      << " 0 0 " << read-start << " 0 chunk=" << model.capacity
+                      << " " << accepted << " " << offered << " " << start << " " << lookups-stats.misses << " " << lookups
+                      << " " << stats.uploads - std::min(stats.uploads, stats.file_blobs) << " " << stats.file_blobs
+                      << " " << stats.file_bytes/1.e6 << " " << read-start << " 0 chunk=" << model.capacity
                       << " experts_streamed=" << prompt_stats.uploads << std::endl;
             if (admission) std::cout << "BADM " << slot << " " << continuing << std::endl;
         } else std::cout << "END " << reason << std::endl;
