@@ -348,12 +348,35 @@ def inspect(config_path: Path | None, *, profile_id: str | None = None, live: bo
         components[-1]["build_metadata"] = "unavailable"
 
     tokenizer = _location(cfg["tokenizer"], cfg, config_path, active_engine_dir=active_engine_dir)
-    for child in ("vocab.json", "merges.txt", "token_type.json"):
+    args = cfg["args"]
+    paths = PATH_FLAGS
+    if cfg.get("arch") == "minimax-m2":
+        paths = {**paths, "--model": "file", "--cache-order": "file"}
+        if args[:1] != ["--model"]:
+            components.append({"name": "model", "kind": "file", "required": True,
+                               "status": "invalid", "reason": "expected --model as the first argument"})
+        if tokenizer.suffix == ".gguf":
+            from strata_control.minimax_gguf import select
+            try:
+                shards = select(tokenizer)
+            except (OSError, ValueError):
+                shards = []
+            model = _location(args[1], cfg, config_path) if len(args) >= 2 else None
+            if not shards or shards[0] != tokenizer or tokenizer != model:
+                components.append({**_item("tokenizer", tokenizer, "file"), "status": "invalid",
+                                   "reason": "expected the first MiniMax GGUF shard as tokenizer and model"})
+            for i, shard in enumerate(shards[1:], 2):
+                components.append(_item(f"model/shard-{i}", shard, "file"))
+            children = ()
+        else:
+            children = ("model.json", "tokenizer.json", "chat_template.jinja")
+    else:
+        children = ("vocab.json", "merges.txt", "token_type.json")
+    for child in children:
         components.append(_item(f"tokenizer/{child}", tokenizer / child, "file"))
 
-    args = cfg["args"]
     for index, arg in enumerate(args):
-        kind = PATH_FLAGS.get(arg)
+        kind = paths.get(arg)
         if kind is None:
             continue
         if index + 1 >= len(args):

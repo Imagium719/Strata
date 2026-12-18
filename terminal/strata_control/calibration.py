@@ -101,14 +101,22 @@ def preview(ref: str) -> dict:
     source_bytes = path.read_bytes()
     if json.loads(source_bytes.decode("utf-8-sig")) != cfg:
         raise ProfileError("run config changed during calibration preview; retry", 6)
+    knobs = ["--pcie-frac", "--spec-min-p", "--pool-workers", "--adapt-every", "--adapt-swaps",
+             "--adapt-decay", "--prefill-pipe"]
+    if cfg.get("arch") == "minimax-m2":
+        args = cfg["args"]
+        knobs.remove("--spec-min-p")
+        if ("--tier", "A") in zip(args, args[1:]):
+            knobs = ["--prefill-pipe"]
+        elif "--adaptive" not in args:
+            knobs = [k for k in knobs if not k.startswith("--adapt-")]
     return {"profile": profile["id"] if profile else None, "profile_revision": revision,
             "source_config": str(path), "source_sha256": hashlib.sha256(source_bytes).hexdigest(),
             "model_name": cfg.get("model_name"), "backend": cfg.get("backend") or "unverified",
             "devices_selected": cfg.get("gpu"), "tool": "tools/calibrate.py",
             "tool_available": _tools_available(),
             "estimated_minutes": [15, 30], "requires_exclusive_engine": True,
-            "settings_measured": ["--pcie-frac", "--spec-min-p", "--pool-workers",
-                                  "--adapt-every", "--adapt-swaps", "--adapt-decay", "--prefill-pipe"],
+            "settings_measured": knobs,
             "component_preflight": components, "hardware_identity": "unverified_until_measurement",
             "would_start_engine": False, "would_write_config": False}
 
@@ -196,18 +204,21 @@ def _identity(path: Path, cfg: dict, profile: dict | None, revision: str | None)
                 raise ProfileError(f"component changed during calibration: {item['name']}", 5) from None
             files.append({"name": item["name"], "path": str(file_path),
                           "size": details.st_size, "modified_ns": details.st_mtime_ns})
-    return {"source_sha256": _digest(path), "engine_sha256": _digest(engine),
+    return {**({"arch": "minimax-m2"} if cfg.get("arch") == "minimax-m2" else {}),
+            "source_sha256": _digest(path), "engine_sha256": _digest(engine),
             "suite_sha256": _digest(Path(cal.__file__)), "hardware_key": _hardware_key(cfg),
             "model_name": cfg.get("model_name"), "backend": cfg.get("backend"), "gpu": cfg.get("gpu"),
             "profile_id": profile["id"] if profile else None, "profile_revision": revision,
             "required_file_metadata": files, "model_integrity": "metadata_only_unverified"}
 
 
-def _validate_settings(settings: object) -> dict[str, str]:
+def _validate_settings(settings: object, *, minimax=False) -> dict[str, str]:
     if not isinstance(settings, dict) or set(settings) - ALLOWED_SETTINGS:
         raise ProfileError("calibration report has unsupported settings", 5)
     out = {}
     for flag, raw in settings.items():
+        if minimax and flag == "--spec-min-p":
+            raise ProfileError("MiniMax M2 has no draft confidence floor", 5)
         if not isinstance(raw, str) or len(raw) > 32:
             raise ProfileError(f"calibration setting {flag} must be a short string", 5)
         try:
@@ -220,6 +231,9 @@ def _validate_settings(settings: object) -> dict[str, str]:
             if not 0 <= number <= 1:
                 raise ProfileError(f"calibration setting {flag} must be in 0..1", 5)
         else:
+            if minimax and flag == "--prefill-pipe" and raw == "0":
+                out[flag] = raw
+                continue
             if not raw.isdecimal() or not 1 <= int(raw) <= 8192:
                 raise ProfileError(f"calibration setting {flag} must be a positive whole number", 5)
         out[flag] = raw
@@ -350,7 +364,7 @@ def _measure_locked(ref: str, path: Path, profile: dict | None, revision: str | 
         raise ProfileError(f"calibration measurement failed ({type(exc).__name__}); config unchanged", 6) from None
     if not isinstance(result, dict) or not isinstance(result.get("report"), dict):
         raise ProfileError("calibration returned no measurement report", 6)
-    settings = _validate_settings(result.get("settings"))
+    settings = _validate_settings(result.get("settings"), minimax=cfg.get("arch") == "minimax-m2")
     try:
         end_path, end_profile, end_revision, end_cfg = _target(ref)
         unchanged = path == end_path and identity == _identity(end_path, end_cfg, end_profile, end_revision)
@@ -391,7 +405,7 @@ def load_report(path: Path) -> dict:
             not math.isfinite(report["created_at"]) or \
             not re.fullmatch(r"[0-9a-f]{32}", str(report.get("report_id", ""))):
         raise ProfileError("unsupported calibration report", 5)
-    _validate_settings(report.get("settings"))
+    _validate_settings(report.get("settings"), minimax=report["identity"].get("arch") == "minimax-m2")
     if report.get("body_sha256") != _body_sha256(report):
         raise ProfileError("calibration report contents changed after measurement", 5)
     return report
@@ -429,17 +443,23 @@ def _smoke(cfg: dict, source_path: Path) -> int:
     from serve import inkling_kind
     cal = _full_folder("tools.calibrate")
     tokdir = _resolved(cfg["tokenizer"], cfg, source_path)
-    vocab = json.loads((tokdir / "vocab.json").read_text(encoding="utf-8"))
-    tokens = [None] * len(vocab)
-    for token, index in vocab.items():
-        tokens[index] = token
-    tok = st.Tokenizer(tokens, (tokdir / "merges.txt").read_text(encoding="utf-8").split("\n"),
-                       json.loads((tokdir / "token_type.json").read_text(encoding="utf-8")))
-    engine = StrataEngine(str(_resolved(cfg["exe"], cfg, source_path)), engine_args(cfg),
+    args = engine_args(cfg)
+    if cfg.get("arch") == "minimax-m2":
+        _, chat = cal.minimax_inputs(tokdir)
+        ids = chat("Say OK.")
+        args = cal.minimax_read_only(args, cfg.get("cwd"))
+    else:
+        vocab = json.loads((tokdir / "vocab.json").read_text(encoding="utf-8"))
+        tokens = [None] * len(vocab)
+        for token, index in vocab.items():
+            tokens[index] = token
+        tok = st.Tokenizer(tokens, (tokdir / "merges.txt").read_text(encoding="utf-8").split("\n"),
+                           json.loads((tokdir / "token_type.json").read_text(encoding="utf-8")))
+        ids = cal.chat_ids(tok, "Say OK.")
+    engine = StrataEngine(str(_resolved(cfg["exe"], cfg, source_path)), args,
                           cwd=cfg.get("cwd"), log=cfg.get("log"), env=child_env(cfg),
                           inkling=inkling_kind.is_inkling(cfg))
     try:
-        ids = cal.chat_ids(tok, "Say OK.")
         count = sum(token is not None for token in engine.generate(ids, 16, {"temperature": 0}, threading.Event()))
         if count < 1:
             raise ProfileError("candidate engine produced no tokens in smoke generation", 6)

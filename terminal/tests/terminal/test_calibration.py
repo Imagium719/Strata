@@ -72,6 +72,39 @@ class CalibrationFlowTests(unittest.TestCase):
                                                                   "candidate": [12.0, 12.2, 12.1]},
                            "tok_s": 12.1, "seconds": 30}}
 
+    def test_minimax_plan_and_review_bind_actual_model_and_order(self):
+        cfg = json.loads(self.config.read_text())
+        for name in ("model.json", "tokenizer.json", "chat_template.jinja"):
+            (Path(cfg["tokenizer"]) / name).write_text("data")
+        model = self.root / "sample.m2rp"
+        order = self.root / "experts.order"
+        model.write_bytes(b"weight")
+        order.write_bytes(b"ranking")
+        cfg.update(arch="minimax-m2", args=["--model", str(model), "--cache-order", str(order),
+                                            "--cpu-experts", "8", "--adaptive", "--prefill-pipe", "auto"])
+        self.config.write_text(json.dumps(cfg))
+        plan = calibration.preview(str(self.config))
+        self.assertTrue(plan["component_preflight"]["ok"])
+        self.assertNotIn("--spec-min-p", plan["settings_measured"])
+        with self.assertRaises(calibration.ProfileError):
+            calibration._validate_settings({"--spec-min-p": "0.5"}, minimax=True)
+
+        def measure(*args, **kw):
+            result = self.fake_result(*args, **kw)
+            result["settings"].update({"--pool-workers": "4", "--prefill-pipe": "0"})
+            return result
+
+        path = self.root / "sweep.json"
+        calibration.measure(str(self.config), path, exclusive_ack=True, runner=measure)
+        after = calibration.review(str(self.config), path)["after_args"]
+        self.assertNotIn("--cpu-experts", after)
+        self.assertNotIn("--spec-min-p", after)
+        self.assertEqual(after[after.index("--prefill-pipe") + 1], "0")
+        order.write_bytes(b"new ranking")
+        self.assertFalse(calibration.review(str(self.config), path)["applicable"])
+        model.unlink()
+        self.assertFalse(calibration.preview(str(self.config))["component_preflight"]["ok"])
+
     def test_desktop_calibration_receipts_recover_measure_apply_and_rollback(self):
         def send(action, params):
             return management.dispatch({"schema_version": 1, "action": action,

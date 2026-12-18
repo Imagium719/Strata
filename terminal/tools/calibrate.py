@@ -151,7 +151,8 @@ def doc_prompt(tok):
     return make
 
 
-def measure_pipe(eng, make, say=print) -> tuple[float, dict]:
+def measure_pipe(eng, make, say=print, *, default=0, values=PIPE_VALUES, sizes=PIPE_TOKENS,
+                 base_tune=None, cancel_event=None) -> tuple[float | None, dict]:
     """--prefill-pipe on one running engine (a layer split): the prompt read speed of fresh prompts per value, then the
     best against the default (0) in SWEEP_ROUNDS paired rounds (back to back, the order alternating).  It is kept only
     when it is faster in every round and by more than MIN_GAIN in the median: on two RTX 3090 Ti one read can be 20%
@@ -161,29 +162,35 @@ def measure_pipe(eng, make, say=print) -> tuple[float, dict]:
 
     def rate(v: float) -> float:
         ms = toks = 0.0
-        for n in PIPE_TOKENS:
+        for n in sizes:
+            _check_cancel(cancel_event)
             reads[0] += 1
-            sampling = {"temperature": 0, "strata_checkpoint": False, "strata_tune": {"prefill_pipe": v}}
-            for _ in eng.generate(make(reads[0], n), 1, sampling, threading.Event()):
+            tune = dict(base_tune or {})
+            if v is not None:       # None benchmarks the profile, including --prefill-pipe auto.
+                tune["prefill_pipe"] = v
+            sampling = {"temperature": 0, "strata_checkpoint": False, "strata_tune": tune}
+            for _ in eng.generate(make(reads[0], n), 1, sampling, cancel_event or threading.Event()):
                 pass
+            _check_cancel(cancel_event)
             last = eng.last or {}
             ms += float(last.get("prompt_ms") or 0.0)
             toks += float(last.get("prompt_read") or (last.get("prompt_tokens") or 0) - (last.get("reused") or 0))
         return toks / (ms / 1000.0) if ms > 0 and toks > 0 else 0.0
 
-    rate(0)                                            # the first long read after a start faults the weights in
+    rate(default)                    # the first long read after a start faults the weights in
     by_value = {}
-    for v in PIPE_VALUES:
+    for v in dict.fromkeys((default, *values)):
         by_value[v] = [rate(v)]
-        say(f"    prompt chunks {'off' if v == 0 else 'evened out' if v == 1 else f'b/a {v}'}: {by_value[v][0]:.0f} tok/s")
+        label = {None: "profile", 0: "off", 1: "evened out"}.get(v, f"b/a {v}")
+        say(f"    prompt chunks {label}: {by_value[v][0]:.0f} tok/s")
     best = max(by_value, key=lambda k: by_value[k][0])
-    confirm = {0: [], best: []}
-    chosen = 0
-    if best != 0:
+    confirm = {default: [], best: []}
+    chosen = default
+    if best != default:
         for r in range(SWEEP_ROUNDS):
-            for k in ((0, best) if r % 2 == 0 else (best, 0)):
+            for k in ((default, best) if r % 2 == 0 else (best, default)):
                 confirm[k].append(rate(k))
-        gains = [c / d - 1.0 for d, c in zip(confirm[0], confirm[best]) if d > 0]
+        gains = [c / d - 1.0 for d, c in zip(confirm[default], confirm[best]) if d > 0]
         if len(gains) == SWEEP_ROUNDS and min(gains) > 0.0 and statistics.median(gains) > MIN_GAIN:
             chosen = best
     return chosen, {"pipe_sweep": {str(k): v for k, v in by_value.items()},
@@ -214,11 +221,19 @@ class Session:
             sampling = {"temperature": 0}
             if tune:
                 sampling["strata_tune"] = tune
-            n = sum(1 for t in self.engine.generate(ids, max_new or MAX_NEW, sampling,
+            mini = getattr(self.engine, "minimax_m2_engine", False) is True
+            limit = max_new or MAX_NEW
+            if mini:
+                limit = min(limit, self.engine.max_context - len(ids) + 1)
+                sampling["strata_checkpoint"] = False
+            n = sum(1 for t in self.engine.generate(ids, limit, sampling,
                                                    self.cancel_event or threading.Event())
                     if t is not None)
             _check_cancel(self.cancel_event)
             ms = (self.engine.last or {}).get("decode_ms") or 0.0
+            if mini:
+                # The last prompt row provides the first token, outside decode_ms.
+                n = int((self.engine.last or {}).get("generated", n)) - 1
             if n > 8 and ms > 0:
                 rates.append(n / (ms / 1000.0))
         return statistics.median(rates) if rates else 0.0
@@ -250,8 +265,13 @@ def run(cfg: dict, say=print, start_engine=None, *, progress=None, cancel_event=
                 e = child_env(cfg)
                 e.update(env or {})
                 return StrataEngine(cfg["exe"], args, cwd=cfg.get("cwd"), log=cfg.get("log"), env=e)
-        import strata_tokenizer as ST
         tpath = Path(cfg["tokenizer"])
+        if cfg.get("arch") == "minimax-m2":
+            tok, chat = minimax_inputs(tpath)
+            return measure_minimax(minimax_read_only(engine_args(cfg), cfg.get("cwd")),
+                                   [chat(p) for p in MINIMAX_PROMPTS], start_engine,
+                                   minimax_documents(tok, chat), say, progress, cancel_event)
+        import strata_tokenizer as ST
         vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
         toks = [None] * len(vocab)
         for t, i in vocab.items():
@@ -264,6 +284,172 @@ def run(cfg: dict, say=print, start_engine=None, *, progress=None, cancel_event=
                            hip=cfg.get("backend") == "hip")
         return measure(engine_args(cfg), ids_list, start_engine, say, host_worker_extras(), doc_prompt(tok),
                        hip=cfg.get("backend") == "hip", progress=progress, cancel_event=cancel_event)
+
+
+# MiniMax uses its own tokenizer and template and has no draft confidence
+# score. Run the same sweeps, paired confirmations and restart checks against
+# the profile's original settings, with a bilingual dialogue workload.
+MINIMAX_PROMPTS = (
+    "你是守夜的灯塔管理员。门外有人敲门，手里拿着一张过期三十年的船票。以第一人称写一段约六百字的对话，逐渐揭开乘客的来历。",
+    "Play the station master in a mountain village. A traveller has arrived on a train that stopped running a "
+    "century ago. Write a 600 word scene in the first person, with dialogue and an unexpected discovery.",
+    "Explain how a refrigerator moves heat from inside to outside. Write a detailed beginner's guide, "
+    "then walk through three common problems and how to diagnose them.",
+)
+
+
+def minimax_inputs(path):
+    from serve import minimax_m2_kind
+    from serve.frontend import ChatTemplate
+    tok = minimax_m2_kind.tokenizer(path)
+    template = ChatTemplate(path / "chat_template.jinja", source=getattr(tok, "minimax_template", None))
+
+    def chat(text):
+        prompt = template.render([{"role": "user", "content": text}])
+        if not prompt.endswith("]~b]ai\n<think>\n"):
+            raise ValueError("incorrect MiniMax M2 chat template")
+        return tok.encode(prompt + "</think>\n\n", parse_special=True)
+    return tok, chat
+
+
+def minimax_documents(tok, chat):
+    docs = ROOT / "docs" if (ROOT / "docs").is_dir() else ROOT.parent / "docs"
+    text = "\n\n".join(p.read_text(encoding="utf-8", errors="replace") for p in sorted(docs.glob("*.md")))
+    body = tok.encode(text[:65000] or "\n".join(MINIMAX_PROMPTS), parse_special=False)
+
+    def make(i, n):
+        ids = chat(f"[calibration read {i}] Summarize the following text:\n")
+        at = len(ids) - 1 - ids[::-1].index(200020)   # insert before the user's end marker
+        size = max(0, n - len(ids))
+        return ids[:at] + (body * (size // len(body) + 1))[:size] + ids[at:]
+    return make
+
+
+def minimax_read_only(args, cwd=None):
+    """Never collect heat from the calibration prompts in a person's profile."""
+    target = arg_value(args, "--expert-profile-save")
+    if target is None:
+        return list(args)
+    out = with_arg(with_arg(args, "--expert-profile-save", None), "--expert-profile-save-every", None)
+    if (Path(cwd or ".") / target).is_file():
+        out = with_arg(out, "--expert-profile", target)
+    return out
+
+
+def measure_minimax(base_args, ids_list, start_engine, long_prompt, say=print, progress=None, cancel_event=None):
+    t0 = time.time()
+    report = {}
+    settings = {}
+    _check_cancel(cancel_event)
+    _progress(progress, "loading", 0, 1)
+    say("  Loading MiniMax M2 for the measurements ...")
+    # A CPU pool must exist to try a different share per request. For a
+    # GPU-only profile reproduce its original setting with pcie_frac=1.
+    workers = arg_value(base_args, "--pool-workers") or arg_value(base_args, "--cpu-experts")
+    share = arg_value(base_args, "--pcie-frac")
+    gpu_only = not workers or (share not in (None, "auto") and float(share) == 1)
+    args = base_args
+    if gpu_only and arg_value(base_args, "--tier") != "A":
+        args = apply(args, {"--pool-workers": workers or "auto", "--pcie-frac": "0"})
+    eng = start_engine(args)
+    try:
+        info = eng.info
+        if "cold_bytes" not in info:
+            raise ValueError("rebuild the MiniMax M2 engine to calibrate this profile")
+        if eng.max_context < max(map(len, ids_list)) + 16:
+            raise ValueError("the MiniMax calibration prompts need a larger context")
+        cold = int(info["cold_bytes"]) > 0
+        pool = int(info.get("pool_workers", 0))
+        can_adapt = cold and int(info.get("adaptive", 0))
+        default = 1.0 if gpu_only else float(info.get("pcie_frac", 1))
+        baseline = {"pcie_frac": 1.0} if gpu_only and pool else {}
+        session = Session(eng, ids_list, cancel_event)
+        report["default"] = {"pcie_frac": share or default, "pool_workers": pool if workers else 0,
+                             "cold_bytes": int(info["cold_bytes"])}
+        for _ in range(2):
+            session.rate(baseline)
+        _progress(progress, "loading", 1, 1)
+        tuned = baseline
+        if cold and pool:
+            values = sorted(set(PCIE_FRACS) | {round(default, 2)})
+            rates = sweep(session, values, {}, "pcie_frac", "PCIe share", say, progress, "pcie_share")
+            best = max(rates, key=lambda x: statistics.median(rates[x]))
+            report["pcie_sweep"] = {str(k): v for k, v in rates.items()}
+            candidate = {"pcie_frac": best}
+            confirm = {"profile": [], "candidate": []}
+            _progress(progress, "confirmation", 0, 2 * SWEEP_ROUNDS)
+            for r in range(SWEEP_ROUNDS):
+                for key in (("profile", "candidate") if r % 2 == 0 else ("candidate", "profile")):
+                    confirm[key].append(session.rate(baseline if key == "profile" else candidate))
+                    _progress(progress, "confirmation", sum(map(len, confirm.values())), 2 * SWEEP_ROUNDS)
+            report["confirm"] = confirm
+            report["candidate"] = candidate
+            winner = pick(confirm, "profile")
+            if winner == "candidate" and (share == "auto" or abs(default - best) > .005):
+                tuned = candidate
+                settings["--pcie-frac"] = f"{best:.2f}"
+                if not workers:
+                    settings["--pool-workers"] = str(pool)
+            else:
+                winner = "profile"
+            rate = statistics.median(confirm[winner])
+            say(f"  PCIe confirmation: profile {statistics.median(confirm['profile']):.1f}, "
+                f"candidate {statistics.median(confirm['candidate']):.1f} tok/s. Keeping {winner}.")
+        else:
+            report["decode"] = [session.rate() for _ in range(SWEEP_ROUNDS)]
+            rate = statistics.median(report["decode"])
+            say(f"  Decode: {rate:.1f} tok/s. No CPU pool or no cold experts.")
+        if not rate:
+            raise ValueError("no complete MiniMax decode sample")
+        if int(info.get("prefill_stages", 1)) > 1:
+            sizes = sorted({min(eng.max_context, n) for n in PIPE_TOKENS})
+            pipe = arg_value(base_args, "--prefill-pipe") or "0"
+            current = None if pipe == "auto" else int(pipe)
+            chosen, reads = measure_pipe(eng, long_prompt, say, default=current, sizes=sizes,
+                                         values=(*PIPE_VALUES, 128, 256), base_tune=tuned, cancel_event=cancel_event)
+            report.update(reads)
+            if chosen != current:
+                settings["--prefill-pipe"] = str(chosen)
+    finally:
+        close(eng)
+    # Measure the active policy after restart, without per-request overrides.
+    if cold and pool and tuned.get("pcie_frac", default) < 1:
+        by_workers = {}
+        candidates = worker_candidates(pool, host_worker_extras())
+        for i, w in enumerate(candidates):
+            _check_cancel(cancel_event)
+            _progress(progress, "cpu_workers", i, len(candidates))
+            say(f"  Measuring {w} CPU workers (restarts the engine) ...")
+            args = apply(base_args, {**settings, "--pool-workers": str(w)})
+            measure_candidate(start_engine, args, f"{w} workers", say, report, by_workers, w, ids_list,
+                              cancel_event=cancel_event)
+        _progress(progress, "cpu_workers", len(candidates), len(candidates))
+        report["workers"] = {str(k): v for k, v in by_workers.items()}
+        best = pick(by_workers, pool)
+        if best != pool:
+            settings["--pool-workers"] = str(best)
+        if by_workers.get(best):
+            rate = statistics.median(by_workers[best])
+    if can_adapt:
+        by_adapt = {}
+        for i, candidate in enumerate(ADAPT_CANDIDATES):
+            _check_cancel(cancel_event)
+            _progress(progress, "expert_tier", i, len(ADAPT_CANDIDATES))
+            key = "/".join(candidate) if candidate else "profile"
+            say(f"  Measuring the expert tier {key} (restarts the engine) ...")
+            args = apply(base_args, {**settings, **dict(zip(ADAPT_FLAGS, candidate or ()))})
+            measure_candidate(start_engine, args, "expert tier " + key, say, report, by_adapt, key, ids_list,
+                              TIER_MAX_NEW, cancel_event=cancel_event)
+        _progress(progress, "expert_tier", len(ADAPT_CANDIDATES), len(ADAPT_CANDIDATES))
+        report["adapt"] = by_adapt
+        best = pick(by_adapt, "profile")
+        if best != "profile":
+            settings.update(zip(ADAPT_FLAGS, best.split("/")))
+        if by_adapt.get(best):
+            rate = statistics.median(by_adapt[best])
+    _check_cancel(cancel_event)
+    report.update(seconds=round(time.time() - t0), tok_s=round(rate, 1))
+    return {"settings": settings, "env": {}, "report": report}
 
 
 def engine_args(cfg: dict) -> list[str]:
@@ -527,6 +713,20 @@ def apply(args: list[str], settings: dict) -> list[str]:
     default (setup's --spec-min-p 0.5, the engine's own PCIe share and worker count), so an older calibration's
     values never linger."""
     out = list(args)
+    if args[:1] == ["--model"]:
+        from serve.minimax_m2_kind import is_engine
+        if is_engine("", args):
+            # Measure against the original profile. Preserve its automatic
+            # policies unless a replacement passed confirmation.
+            for flag, value in settings.items():
+                if flag not in DEFAULTS or flag == "--spec-min-p":
+                    raise ValueError(f"unsupported MiniMax calibration setting {flag}")
+                if flag == "--pool-workers":
+                    out = with_arg(out, "--cpu-experts", None)
+                if flag == "--pcie-frac":
+                    out = with_arg(out, "--cpu-expert-pct", None)
+                out = with_arg(out, flag, value)
+            return out
     for flag, default in DEFAULTS.items():
         out = with_arg(out, flag, settings.get(flag, default))
     return out

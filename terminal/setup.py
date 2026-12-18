@@ -8956,6 +8956,16 @@ def hardware_key(cfg: dict) -> str:
     g = {"name": " + ".join(x.get("name", "?") for x in gl), "vram_gb": sum(x.get("vram_gb", 0) for x in gl)}
     a = cfg.get("args", [])
     ctx = a[a.index("--max-context") + 1] if "--max-context" in a else "?"
+    if cfg.get("arch") == "minimax-m2":
+        # Distinguish different quantizations, KV layouts and placement budgets.
+        # Exclude the knobs the calibration itself changes.
+        flags = ("--model", "--context", "--prefill-batch", "--tier", "--kv", "--kv-resident",
+                 "--vram-reserve-mib", "--host-expert-mib", "--cpu-prefill", "--parallel", "--cache-order")
+        hardware = {k: v for k, v in zip(a, a[1:]) if k in flags}
+        hardware["gpu"] = sel
+        hardware["options"] = sorted(x for x in a if x in ("--kv8", "--adaptive", "--decode-graph"))
+        import hashlib
+        ctx = "minimax-m2-" + hashlib.sha256(json.dumps(hardware, sort_keys=True).encode()).hexdigest()[:24]
     return "|".join([g.get("name", "?"), f"{g.get('vram_gb', 0):.0f}GB", cpu_info()[0], f"{ram_gb():.0f}GB",
                      cfg.get("model_name", "?"), ctx, "images" if "--vision" in a else "text"])
 

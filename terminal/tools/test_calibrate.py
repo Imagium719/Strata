@@ -20,6 +20,87 @@ sys.path.insert(0, str(ROOT))
 import calibrate as CAL  # noqa: E402
 
 
+class MiniMaxSweepTests(unittest.TestCase):
+    base = ["--model", "sample.m2rp", "--prefill-batch", "1024", "--balance-layers",
+            "--prefill-pipe", "auto", "--adaptive"]
+
+    def run_sweep(self, *args, cold=4096, gain=1.25):
+        starts = []
+        reads = []
+
+        class MiniMax:
+            max_context = 4096
+            minimax_m2_engine = True
+
+            def __init__(self, argv):
+                starts.append(argv)
+                self.args = argv
+                n = CAL.arg_value(argv, "--pool-workers") or CAL.arg_value(argv, "--cpu-experts")
+                self.info = {"cold_bytes": cold, "pcie_frac": .55,
+                             "pool_workers": (6 if n == "auto" else int(n or 0)) if cold else 0,
+                             "prefill_stages": 2, "adaptive": 1}
+
+            def generate(self, ids, limit, sampling, _cancel):
+                tune = sampling.get("strata_tune", {})
+                assert set(tune) <= {"pcie_frac", "prefill_pipe"}
+                assert sampling["strata_checkpoint"] is False
+                assert len(ids) + limit - 1 <= self.max_context
+                if limit == 1:
+                    reads.append(len(ids))
+                share = tune.get("pcie_frac", float(CAL.arg_value(self.args, "--pcie-frac") or .55))
+                speed = 30 * (gain if share == 0 else 1)
+                if CAL.arg_value(self.args, "--pool-workers") == "4":
+                    speed *= gain
+                if CAL.arg_value(self.args, "--adapt-swaps") == "160":
+                    speed *= gain
+                prefill = 900 if tune.get("prefill_pipe") == 0 else 600
+                self.last = {"generated": limit, "decode_ms": (limit - 1) * 1000 / speed,
+                             "prompt_read": len(ids), "prompt_ms": 1000 * len(ids) / prefill}
+                yield from range(limit)
+        with mock.patch.object(CAL, "host_worker_extras", return_value=[]):
+            result = CAL.measure_minimax(self.base + list(args), [[1, 2]], MiniMax, lambda i, n: [i] * n,
+                                         say=lambda _: None)
+        self.assertEqual(set(reads), {2048, 4096})
+        for argv in starts:
+            self.assertNotIn("--spec-min-p", argv)
+            self.assertLessEqual(argv.count("--pool-workers") + argv.count("--cpu-experts"), 1)
+        return result, starts
+
+    def test_all_resident_only_uses_pipeline(self):
+        result, starts = self.run_sweep("--tier", "A", cold=0)
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(result["settings"], {"--prefill-pipe": "0"})
+        self.assertEqual(result["report"]["tok_s"], 30)
+        self.assertNotIn("pcie_sweep", result["report"])
+        self.assertNotIn("--pool-workers", starts[0])
+
+    def test_workers_and_swaps_and_aliases(self):
+        result, _ = self.run_sweep()
+        self.assertEqual(result["settings"], {"--pcie-frac": "0.00", "--pool-workers": "4",
+                                               "--adapt-every": "1", "--adapt-swaps": "160",
+                                               "--adapt-decay": "0.97", "--prefill-pipe": "0"})
+        base = self.base + ["--cpu-experts", "6", "--cpu-expert-pct", "70"]
+        args = CAL.apply(base, result["settings"])
+        self.assertNotIn("--cpu-experts", args)
+        self.assertNotIn("--cpu-expert-pct", args)
+        self.assertNotIn("--spec-min-p", args)
+        self.assertEqual(CAL.apply(base, {}), base)
+
+    def test_no_false_win_within_noise(self):
+        result, _ = self.run_sweep("--cpu-experts", "6", gain=1.005)
+        self.assertEqual(result["settings"], {"--prefill-pipe": "0"})
+
+    def test_no_profile_writes_or_fake_draft(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "profile.bin"
+            args = [*self.base, "--expert-profile-save", "profile.bin", "--expert-profile-save-every", "1"]
+            self.assertEqual(CAL.minimax_read_only(args, folder), self.base)
+            path.write_bytes(b"learned")
+            self.assertEqual(CAL.minimax_read_only(args, folder), [*self.base, "--expert-profile", "profile.bin"])
+        with self.assertRaises(ValueError):
+            CAL.apply(self.base, {"--spec-min-p": "0.5"})
+
+
 class FakeEngine:
     """Speed = f(pcie_frac, spec_min_p, workers): the GEN line's tune keys arrive as `strata_tune`.
     `dies`: setting values whose engine exits during its first generation (the #267 class, mid-measurement)."""
