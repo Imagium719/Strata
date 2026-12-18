@@ -49,7 +49,7 @@ def default_unsteady(ctx: "Context") -> bool:
 BOOL_FLAGS = frozenset({"--kv-grow", "--trim-stage-weights", "--no-host-worker", "--no-pool", "--mmap-experts",
                         "--resident-experts", "--prompt-cache-tail", "--prompt-cache-spread", "--vram-elastic",
                         "--split-skip-if-fits", "--resident-cpu-experts", "--no-hit-poke",
-                        "--expert-cache-per-layer", "--batch-mtp"})
+                        "--expert-cache-per-layer", "--batch-mtp", "--decode-graph"})
 
 
 
@@ -81,6 +81,28 @@ class Arm:
 
 
 ARMS: tuple[Arm, ...] = (
+    # MiniMax uses one graph per layer. Host computation can change rounding
+    # and pipeline chunks can change the projection reduction, so ask first.
+    Arm("m2_graph", "Use CUDA graphs for one-token decode", "exact", {"--decode-graph": True},
+        families=("minimax-m2",), backends=("cuda",), classes=("M",)),
+    Arm("m2_cpu_misses", "Run cache misses on the CPU", "placement",
+        {"--cpu-experts": "auto", "--pcie-frac": 0.0}, families=("minimax-m2",), backends=("cuda",),
+        classes=("M",), needs=("cold_experts", "no_cpu_pool")),
+    Arm("m2_adapt", "Update the expert cache every step", "placement",
+        {"--adapt-every": 1, "--adapt-swaps": 80, "--adapt-decay": 0.97},
+        families=("minimax-m2",), backends=("cuda",), classes=("M",), needs=("cold_experts", "adaptive_cache")),
+    Arm("m2_pipe", "Size prompt chunks for the measured links", "placement", {"--prefill-pipe": "auto"},
+        families=("minimax-m2",), backends=("cuda",), classes=("M",), needs=("layer_split",), metric="prompt"),
+    Arm("m2_cpu_prefill", "Use CPU workers for single-row prompt experts", "placement", {"--cpu-prefill": 1},
+        families=("minimax-m2",), backends=("cuda",), classes=("M",), needs=("cold_experts", "cpu_pool"),
+        metric="prompt"),
+    Arm("m2_fixed_pipe", "Use the configured prompt chunk size", "placement", {"--prefill-pipe": 0},
+        families=("minimax-m2",), backends=("cuda",), classes=("M",), needs=("layer_split", "pipe_enabled"),
+        deep_only=True, metric="prompt"),
+    Arm("m2_adapt_many", "Allow up to 160 expert swaps per step", "placement",
+        {"--adapt-every": 1, "--adapt-swaps": 160, "--adapt-decay": 0.97},
+        families=("minimax-m2",), backends=("cuda",), classes=("M",), needs=("cold_experts", "adaptive_cache"),
+        deep_only=True),
     # --- long contexts (spec 4.3, 3.3): exact, measured +5.4% decode (5/5) at 128K on the R9700 --------------------------------
     Arm("kv_resident_64k", "Keep more of the conversation in graphics memory", "exact", {"--kv-resident": 65536},
         classes=("A", "B", "C"), backends=("cuda", "hip"), needs=("ctx_ge_128k",)),
@@ -185,6 +207,7 @@ ANSWER_OF_FLAG: dict[str, str] = {
     "--adapt-swaps": "placement", "--adapt-decay": "placement", "--adapt-min-gain": "placement",
     "--pcie-frac": "placement", "--spec": "placement", "--mtp": "placement", "--lookup-chain": "placement",
     "--kv": "quality", "--adapt-async": "nonrepeatable",
+    "--cpu-experts": "placement", "--cpu-prefill": "placement", "--prefill-pipe": "placement",
 }
 
 
@@ -215,6 +238,21 @@ class Context:
 
 def condition_holds(name: str, ctx: Context) -> bool:
     f = ctx.facts
+    if ctx.family == "minimax-m2":
+        pool = "--cpu-experts" in ctx.base_args or "--pool-workers" in ctx.base_args
+        if name == "cold_experts":
+            return int(f["cold_bytes"]) > 0 if "cold_bytes" in f else _current(ctx.base_args, "--tier") != "A"
+        if name == "adaptive_cache":
+            return bool(f.get("adaptive", "--adaptive" in ctx.base_args))
+        if name == "cpu_pool":
+            return int(f["workers"]) > 0 if "workers" in f else pool
+        if name == "no_cpu_pool":
+            return not pool
+        if name == "layer_split":
+            helpers = sum(a == "--peer-device" or a.startswith("--expert-cache-device") for a in ctx.base_args)
+            return int(f.get("prefill_stages", ctx.gpu_count - helpers)) > 1
+        if name == "pipe_enabled":
+            return _current(ctx.base_args, "--prefill-pipe") not in (None, "0")
     return {
         "resident_ram": bool(f.get("resident_ram")) or "--resident-experts" in ctx.base_args,
         "one_gpu": ctx.gpu_count <= 1,
@@ -236,6 +274,8 @@ def condition_holds(name: str, ctx: Context) -> bool:
 def machine_classes(ctx: Context) -> list[str]:
     """The classes of 6.2 this machine belongs to, in the order their candidate lists are walked."""
     classes: list[str] = []
+    if ctx.family == "minimax-m2":
+        return ["M"]
     if ctx.family == "qwen36":
         classes.append("D" if ctx.facts.get("hybrid_experts") else "E")
         return classes

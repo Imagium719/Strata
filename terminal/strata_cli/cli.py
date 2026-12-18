@@ -460,6 +460,7 @@ def parser() -> argparse.ArgumentParser:
                            help="paired repeats per candidate (default 3, the specification's floor)")
     tune_plan.add_argument("--hold", action="append", default=[],
                            help="hold a dimension constant instead of searching it (repeatable)")
+    tune_plan.add_argument("--config", help="MiniMax M2 run configuration, including GPU selection and placement")
     tune_plan.add_argument("--output", choices=("human", "json"), default="human")
 
     tune_run = tune_sp.add_parser(
@@ -490,7 +491,7 @@ def parser() -> argparse.ArgumentParser:
                                "correct; without it correctness is not checked")
     tune_run.add_argument("--api-port", type=int, default=8123)
     tune_run.add_argument("--config", default=None,
-                          help="the run configuration the api mode starts the worker with")
+                          help="the run configuration for API mode or the MiniMax M2 protocol harness")
     tune_run.add_argument("--boot-timeout", type=float, default=600.0,
                           help="how long one candidate may take to become ready")
     tune_run.add_argument("--request-timeout", type=float, default=600.0,
@@ -1917,8 +1918,15 @@ def _tune(a: argparse.Namespace) -> int:
 
     # plan
     engine = _engine_arg(a.engine, a.backend)
+    work = {"note": "the workload is supplied by the measurement harness"}
+    if a.config:
+        from strata_cli import minimax_m2_cmd
+        try:
+            _, _, _, work["minimax_tier"] = minimax_m2_cmd.tuning_base(engine, config_path=a.config)
+        except (ValueError, OSError, ProfileError) as exc:
+            return _error(str(exc), 2, machine)
     plan = tuning.plan_tuning(engine, a.backend, a.model, a.objective,
-                              {"note": "the workload is supplied by the measurement harness"},
+                              work,
                               hold=a.hold, max_trials=a.trials, total_time_s=a.total_time,
                               repeats=a.repeats, devices=[],
                               model_path=getattr(a, "model_path", None))
@@ -1963,14 +1971,26 @@ def _tune_run(a: argparse.Namespace, *, store_root: Path) -> int:
     if not engine.exists():
         return _error(f"no engine binary at {engine}", 2, a.output == "json")
 
-    plan = tuning.plan_tuning(
-        engine, a.backend, a.model, a.objective,
-        {"prompt_tokens": a.prompt_tokens, "max_new": a.max_new, "seed": 1, "temperature": 0.0},
-        hold=a.hold, max_trials=a.trials, total_time_s=a.total_time, repeats=a.repeats, devices=[],
-        model_path=Path(a.model_path) if a.model_path else None, context=a.context,
-        full_digests=a.full_digests)
-
+    mini = None
     workload = {"prompt_tokens": a.prompt_tokens, "max_new": a.max_new, "seed": 1, "temperature": 0.0}
+    model_path, context = Path(a.model_path) if a.model_path else None, a.context
+    if engine.name == "strata-minimax-m2":
+        from strata_cli import minimax_m2_cmd
+        try:
+            mini, model_path, context, tier = minimax_m2_cmd.tuning_base(
+                engine, config_path=a.config, model_path=model_path, context=context)
+        except (ValueError, OSError, ProfileError) as exc:
+            return _error(str(exc), 2, a.output == "json")
+        if a.max_new < 2 or (a.mode == "protocol" and a.prompt_tokens + a.max_new - 1 > context):
+            return _error("MiniMax M2 needs a prompt that fits the context and at least two output tokens",
+                          2, a.output == "json")
+        workload["minimax_tier"] = tier
+    plan = tuning.plan_tuning(
+        engine, a.backend, a.model, a.objective, workload,
+        hold=a.hold, max_trials=a.trials, total_time_s=a.total_time, repeats=a.repeats,
+        devices=[str(g) for g in mini.get("gpu", [])] if mini else [],
+        model_path=model_path, context=context, full_digests=a.full_digests)
+
     if a.mode == "api":
         from strata_control import tune_api
         if not a.config:
@@ -1985,6 +2005,8 @@ def _tune_run(a: argparse.Namespace, *, store_root: Path) -> int:
             config_path=Path(a.config), prompt=a.api_prompt, max_new=a.max_new,
             expect=a.api_expect, port=a.api_port, boot_timeout_s=a.boot_timeout,
             request_timeout_s=a.request_timeout)
+    elif mini:
+        measure = tune_engine.minimax_measure(engine, mini, workload, a.boot_timeout, a.request_timeout)
     else:
         measure = tune_engine.make_measure(engine, workload=workload)
 

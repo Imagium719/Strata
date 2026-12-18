@@ -99,23 +99,31 @@ def choices_from_config(cfg: dict[str, Any], *, use: str = "chat") -> dict[str, 
                 return args[i + 1]
         return None
 
-    ctx = val("--max-context")
+    mini = cfg.get("arch") == "minimax-m2"
+    ctx = val("--context" if mini else "--max-context")
     native = val("--native") or val("--model") or ""
     quant = (_QUANT.search(Path(native).name) or _QUANT.search(str(cfg.get("model_name") or "")))
     profile = cfg.get("ui_resource_profile")
     reserve = cfg.get("vram_reserve_mib")
     room = profile == "work"
+    if mini and reserve is None:
+        reserve = int(val("--vram-reserve-mib") or 0)
     return {
         "model": str(cfg.get("model_name") or Path(native).stem or "model"),
         "quant": quant.group(1).upper() if quant else None,
         "model_file": native,
         "context": int(ctx) if ctx and ctx.isdigit() else None,
-        "kv": val("--kv") or "int8",
+        "kv": val("--kv") or ("f16" if mini and "--kv8" not in args else "int8"),
         "vision": bool(cfg.get("ui_vision_enabled")) or "--vision" in args,
         "goal": "room" if room else "speed",
         "reserve_mib": int(reserve) if isinstance(reserve, (int, float)) else 0,
         "use": use,
-        "family": "qwen36" if (val("--mtp") or "").isdigit() else "flash-next",
+        "family": "minimax-m2" if mini else "qwen36" if (val("--mtp") or "").isdigit() else "flash-next",
+        # A result with CPU misses needs a pool. A result on a model that fits
+        # four cards cannot be used for two cards or a different cache order.
+        **({"placement": tune_machine.stable_hash({"gpu": cfg.get("gpu"), "order": cfg.get("gpu_order"),
+                                                   "args": args[2:], "parallel": cfg.get("parallel")})}
+           if mini else {}),
     }
 
 
@@ -130,7 +138,8 @@ def default_name(choices: dict[str, Any]) -> str:
 def slot_key(choices: dict[str, Any], model_digest: str | None) -> str:
     """Presets of the same model file, context, KV format, pictures and wish compete for the active place."""
     return tune_machine.stable_hash({"m": model_digest, "ctx": choices.get("context"), "kv": choices.get("kv"),
-                                     "v": bool(choices.get("vision")), "g": choices.get("goal")})
+                                     "v": bool(choices.get("vision")), "g": choices.get("goal"),
+                                     **({"placement": choices["placement"]} if "placement" in choices else {})})
 
 
 # --------------------------------------------------------------------------- identity and staleness
@@ -182,7 +191,7 @@ def current_identity(cfg: dict[str, Any], *, exe: str | None = None, pcie: str |
     files = [a for a in args if a.lower().endswith(".gguf")]
     native = None
     for i, a in enumerate(args):
-        if a == "--native" and i + 1 < len(args):
+        if (a == "--native" or (a == "--model" and cfg.get("arch") == "minimax-m2")) and i + 1 < len(args):
             native = args[i + 1]
     first = native or (files[0] if files else None)
     engine_path = exe
@@ -192,8 +201,13 @@ def current_identity(cfg: dict[str, Any], *, exe: str | None = None, pcie: str |
             engine_path = engine_component.expand(ref, cfg, full=False) if ref else None
         except Exception:  # noqa: BLE001
             engine_path = cfg.get("exe")
+    ident = tune_machine.engine_identity(engine_path) if engine_path else {}
+    if cfg.get("arch") == "minimax-m2" and engine_path and not ident.get("sha256") and Path(engine_path).is_file():
+        # Locally built engines have no release manifest.
+        from strata_control import tune_history
+        ident.update(backend="cuda", sha256=tune_history.file_identity(Path(engine_path), full=True)["digest"])
     return {"hardware": tune_machine.hardware_identity(pcie=pcie),
-            "engine": tune_machine.engine_identity(engine_path) if engine_path else {},
+            "engine": ident,
             "model": tune_machine.model_identity([first]) if first and Path(first).is_file() else {},
             "memory_policy": memory_policy(cfg)}
 
@@ -493,7 +507,7 @@ def start_requests(cfg: dict[str, Any]) -> int:
     if isinstance(n, int) and not isinstance(n, bool) and n >= 1:
         return n
     args = [str(a) for a in cfg.get("args") or []]
-    for flag in ("--batch", "--slots"):
+    for flag in (("--parallel",) if cfg.get("arch") == "minimax-m2" else ("--batch", "--slots")):
         if flag in args and args.index(flag) + 1 < len(args) and args[args.index(flag) + 1].isdigit():
             return int(args[args.index(flag) + 1])
     return 1

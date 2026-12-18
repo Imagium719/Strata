@@ -141,12 +141,24 @@ def apply_args_to_config(config: dict[str, Any], argv: Sequence[str]) -> dict[st
         wanted[flag] = [flag] if value is None else [flag, value]
         i += 2 if value is not None else 1
 
+    # Replace aliases as a unit. The MiniMax PCIe share only has an effect
+    # with a pool. A held worker count may come from the original profile.
+    remove = set(wanted)
+    if config.get("arch") == "minimax-m2":
+        if "--kv" in wanted:
+            remove.add("--kv8")
+        if "--pool-workers" in wanted:
+            remove.add("--cpu-experts")
+        if "--pcie-frac" in wanted:
+            remove.add("--cpu-expert-pct")
+            if "--pool-workers" not in wanted and not {"--pool-workers", "--cpu-experts"}.intersection(existing):
+                wanted["--pool-workers"] = ["--pool-workers", "auto"]
     # Strip every occurrence of each recommended flag, then append the recommendation once.
     stripped: list[str] = []
     i = 0
     while i < len(existing):
         item = str(existing[i])
-        if item in wanted:
+        if item in remove:
             i += 2 if (i + 1 < len(existing) and not str(existing[i + 1]).startswith("--")) else 1
             continue
         stripped.append(existing[i])
@@ -159,7 +171,7 @@ def apply_args_to_config(config: dict[str, Any], argv: Sequence[str]) -> dict[st
     # the person asks for is their newer choice.  The hand edits so far are recorded first, so writing "args" here loses none.
     if candidate.get(user_args.WRITTEN_KEY) is not None or candidate.get(user_args.USER_KEY):
         mine = user_args.capture(config)
-        mine = user_args.flat([g for g in user_args.groups(mine) if user_args.flag_of(g) not in wanted])
+        mine = user_args.flat([g for g in user_args.groups(mine) if user_args.flag_of(g) not in remove])
         user_args.stamp(candidate, mine)
         if user_args.WRITTEN_KEY not in config:
             candidate.pop(user_args.WRITTEN_KEY, None)

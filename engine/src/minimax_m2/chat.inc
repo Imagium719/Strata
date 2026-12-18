@@ -90,12 +90,15 @@ void chat_loop(Model& model, bool serve) {
     strata::serve::LineInput in;
     if (serve) {
         in.start(/*reset_on_gen=*/true, /*reset_on_bgen=*/model.parallel > 1);
+        const auto info = model.calibration_info();
+        std::cerr << "MiniMax schedule" << info << " batch_slots=" << (model.parallel > 1 ? model.parallel : 0)
+                  << std::endl;
         std::cout << "INFO engine=strata-minimax-m2 arch=minimax-m2 backend=cuda layers=" << Layers
                   << " vocab=" << Sampler::TokenCount << " chunk=" << model.capacity
                   << " session_reuse=1 logit_bias=1 images=0 spec=" << (model.suffix ? "lookup" : "off")
                   << " batch_slots=" << (model.parallel > 1 ? model.parallel : 0)
                   << " vram_elastic=" << int(model.elastic)
-                  << model.calibration_info()
+                  << info
                   << " slot_read=" << (model.parallel > 1)
                   << "\nREADY " << model.stride << " stop" << std::endl;
     } else std::cout << "READY" << std::endl;

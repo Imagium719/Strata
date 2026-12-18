@@ -395,7 +395,9 @@ class EngineHarness:
 
     def __init__(self, engine: Path, args: dict[str, str], *, workload: dict[str, Any] | None = None,
                  cwd: Path | None = None, env: dict[str, str] | None = None,
-                 boot_timeout_s: float = 600.0, request_timeout_s: float = 600.0) -> None:
+                 boot_timeout_s: float = 600.0, request_timeout_s: float = 600.0,
+                 serve_args: Sequence[str] = ()) -> None:
+        self.serve_args = list(serve_args)
         self.engine = Path(engine)
         self.args = dict(args)
         self.workload = {**DEFAULT_WORKLOAD, **(workload or {})}
@@ -414,7 +416,7 @@ class EngineHarness:
 
     def _argv(self) -> list[str]:
         from strata_control.tuning import engine_command, flag_argv
-        argv = [*engine_command(self.engine), "--serve"]
+        argv = [*engine_command(self.engine), "--serve", *self.serve_args]
         for flag, value in self.args.items():
             argv.extend(flag_argv(flag, value))
         return argv
@@ -612,6 +614,36 @@ def make_measure(engine: Path, workload: dict[str, Any] | None = None,
         try:
             harness.start()
             return harness.measure().to_metrics()
+        finally:
+            harness.close()
+
+    return measure
+
+
+def minimax_measure(engine: Path, base: dict, workload: dict, boot_timeout_s: float, request_timeout_s: float):
+    """Measure the same complete MiniMax profile and GPU order as the HTTP worker."""
+    from serve.server import child_env, engine_args
+    from strata_control.tune_apply import apply_args_to_config, args_to_argv
+    from tools.calibrate import minimax_read_only
+
+    def measure(candidate):
+        cfg = apply_args_to_config(base, args_to_argv(candidate.args))
+        args = minimax_read_only(engine_args(cfg), cfg.get("cwd"))
+        harness = EngineHarness(engine, {}, workload=workload, cwd=cfg.get("cwd"), env=child_env(cfg),
+                                boot_timeout_s=boot_timeout_s, request_timeout_s=request_timeout_s, serve_args=args)
+        try:
+            harness.start()
+            result = harness.measure()
+            # The first decoded token comes from the final prompt row.
+            data = result.to_metrics()
+            ms = result.raw.get("decode_ms", 0)
+            if not ms or result.produced < 2:
+                raise MeasurementError("MiniMax needs at least one measured decode step")
+            data["tokens_per_s"] = data["decode_tokens_per_s"] = (result.produced - 1) * 1000. / ms
+            if result.prompt_tokens_per_s:
+                data["prefill_tokens_per_s"] = result.prompt_tokens_per_s
+            data["ttft_ms"] = result.raw["prompt_ms"]
+            return data
         finally:
             harness.close()
 

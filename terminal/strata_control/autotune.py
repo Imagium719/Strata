@@ -764,6 +764,13 @@ class Tuner:
         round. A win here is only a candidate: the tuner confirms it afterwards in a fresh engine. One value per key can win."""
         points: list[tuple[str, Any]] = []
         for spec in tune_knobs.PER_REQUEST:
+            if self.ctx.family == "minimax-m2":
+                # Prompt splits are judged separately on prompt throughput.
+                # Batched decode has no CPU dispatch or speculative confidence.
+                facts = getattr(eng, "facts", {}) or {}
+                if (spec["key"] != "pcie_frac" or self.o.concurrency > 1 or
+                        not facts.get("cold_bytes") or not facts.get("workers")):
+                    continue
             if self.ctx.backend not in spec["backends"]:
                 continue
             if spec["answer"] != "exact" and not tune_knobs.allowed(spec["answer"], self.ctx):
@@ -871,6 +878,10 @@ def split_args(argv: list[str]) -> list[str]:
 
 
 def detect_family(args: list[str]) -> str:
+    if args[:1] == ["--model"]:
+        from serve.minimax_m2_kind import is_engine
+        if is_engine("", args):
+            return "minimax-m2"
     for i, a in enumerate(args):
         if a == "--mtp" and i + 1 < len(args):
             return "qwen36" if str(args[i + 1]).isdigit() else "flash-next"
@@ -908,9 +919,11 @@ def context_from_config(cfg: dict[str, Any], *, engine_backend: str | None, opts
     wanted = gpu_cfg if isinstance(gpu_cfg, list) else ([gpu_cfg] if isinstance(gpu_cfg, int) else None)
     cards = system.get("gpus") or []
     used = [g for g in cards if not wanted or g.get("index") in wanted] or cards
-    ctx_tokens = 32768
+    family = family or ("minimax-m2" if cfg.get("arch") == "minimax-m2" else detect_family(args))
+    ctx_tokens = 4096 if family == "minimax-m2" else 32768
+    context_flag = "--context" if family == "minimax-m2" else "--max-context"
     for i, a in enumerate(args):
-        if a == "--max-context" and i + 1 < len(args) and str(args[i + 1]).isdigit():
+        if a == context_flag and i + 1 < len(args) and str(args[i + 1]).isdigit():
             ctx_tokens = int(args[i + 1])
     mem = system.get("memory") or {}
     cpu = system.get("cpu") or {}
@@ -924,7 +937,7 @@ def context_from_config(cfg: dict[str, Any], *, engine_backend: str | None, opts
         except Exception:  # noqa: BLE001
             arch = None
     return tune_knobs.Context(
-        backend=backend, family=family or detect_family(args), gpu_count=max(1, len(used)),
+        backend=backend, family=family, gpu_count=max(1, len(used)),
         vram_mib=min((g["vram_total_mib"] for g in used if g.get("vram_total_mib")), default=0),
         ram_gib=int((mem.get("total_mib") or 0) // 1024), model_gib=model_gib_of(args),
         hybrid_cpu=bool(cpu.get("hybrid")), logical_threads=int(cpu.get("logical") or 0), arch=arch,

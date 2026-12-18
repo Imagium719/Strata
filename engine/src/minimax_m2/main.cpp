@@ -32,6 +32,7 @@
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "rope.hpp"
+#include "usage.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -1593,16 +1594,17 @@ int main(int argc, char** argv) try {
     require(setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 1) == 0, "cannot set PCI order");
     // This affects only this standalone process. Honor an external override.
     require(setenv("STRATA_KQ_SPLIT", "1", 0) == 0, "cannot select K-quant kernels");
-    require(argc >= 3, "usage: strata-minimax-m2 --serve --model MODEL | MODEL --plan | --study [--kv-pool N] [--study-lanes N] [--capture-context N] [--capture-pipeline] | --chat [--context N] | N_NEW [--batch 1..8192] "
-                       "[--cpu-experts WORKERS|auto] [--pcie-frac FRAC|auto] [--cpu-prefill 1..8] [--prefill N|auto[:N]] [--prefill-pipe auto|RATIO] [--cpu-expert-kib MAX] [--cpu-expert-pct PERCENT] [--adaptive] [--adapt-every N] [--adapt-swaps N] [--adapt-decay FACTOR] [--rp-cache] [--vram-mib N] [--balance-layers] [--kv f16|q8_0|q4_0|k8v4] [--kv-resident TOKENS] [--cache-order FILE] [--compare] "
-                       "[--fast-projections] [--fast-attention] [--fast-experts] [--split-decode] [--decode-graph] [--gpu-sampler] [--route-stats NEW.csv] "
-#ifdef MM2_EXPERT_OFFSETS
-                       "[--expert-offsets FILE] "
-#endif
-#ifdef MM2_CALIBRATION
-                       "[--replay | --check-slots N] "
-#endif
-                       "[--input IDS.txt | id,id,... ...]");
+    if (argc == 2 && std::string_view(argv[1]) == "--help") {
+        std::cout << Usage;
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]).starts_with("--")) {
+        // Strata's probe invokes an individual flag with no value.
+        const std::string key = "  " + std::string(argv[1]);
+        if (Usage.find(key + " ") == Usage.npos && Usage.find(key + "\n") == Usage.npos)
+            throw std::invalid_argument("unknown argument: " + std::string(argv[1]));
+    }
+    if (argc < 3) throw std::invalid_argument(std::string(Usage));
     bool plan = std::string(argv[2]) == "--plan", compare = false;
     bool serve = std::string(argv[1]) == "--serve";
     require(!serve || (argc >= 4 && std::string(argv[2]) == "--model"), "expected --serve --model MODEL");
@@ -1724,7 +1726,7 @@ int main(int argc, char** argv) try {
             model.mode = Kv::Q8;
         } else if (arg == "--kv") {
             const std::string format = value();
-            if (format == "f16") model.mode = Kv::F16;
+            if (format == "f16" || format == "fp16") model.mode = Kv::F16;
             else if (format == "q8_0" || format == "int8") model.mode = Kv::Q8;
             else if (format == "q4_0") model.mode = Kv::Q4;
             else if (format == "k8v4") model.mode = Kv::K8V4;

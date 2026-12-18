@@ -271,6 +271,10 @@ def make_api_measure(*, python: Path | str, serve_dir: Path, config_path: Path, 
     from strata_control.tune_apply import apply_args_to_config, args_to_argv
 
     base = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    mini = base.get("arch") == "minimax-m2"
+    if mini:
+        from tools.calibrate import minimax_read_only
+        base["args"] = minimax_read_only(base["args"], base.get("cwd"))
 
     def measure(candidate) -> dict[str, float]:
         args = getattr(candidate, "args", candidate)
@@ -283,7 +287,16 @@ def make_api_measure(*, python: Path | str, serve_dir: Path, config_path: Path, 
                              boot_timeout_s=boot_timeout_s, request_timeout_s=request_timeout_s)
         try:
             harness.start()
-            return harness.measure(prompt=prompt, max_new=max_new, expect=expect).to_metrics()
+            result = harness.measure(prompt=prompt, max_new=max_new, expect=expect)
+            data = result.to_metrics()
+            if mini:
+                if result.produced < 2:
+                    raise MeasurementError("MiniMax needs at least one measured decode step")
+                data["tokens_per_s"] = data["decode_tokens_per_s"] = (
+                    result.tokens_per_s * (result.produced - 1) / result.produced)
+                if result.prompt_tokens_per_s:
+                    data["prefill_tokens_per_s"] = result.prompt_tokens_per_s
+            return data
         finally:
             harness.close()
             try:

@@ -294,6 +294,40 @@ def config(a, *, bundle=None, preview=False):
             "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 40}}
 
 
+def tuning_base(engine, *, config_path=None, model_path=None, context=None):
+    """Get the same model, placement and arguments as a normal MiniMax launch."""
+    import argparse
+    from strata_control import profiles
+
+    if config_path:
+        cfg = profiles.read_run_config(Path(config_path))
+        if cfg.get("arch") != "minimax-m2" or Path(cfg["exe"]).resolve() != engine.resolve():
+            raise ValueError("choose a MiniMax M2 configuration for the same --engine")
+    elif model_path:
+        parser = argparse.ArgumentParser(add_help=False)
+        add_options(parser)
+        args = parser.parse_args(["--exe", str(engine), "--model-path", str(model_path)])
+        args.context = context
+        cfg = config(args)
+    else:
+        raise ValueError("MiniMax M2 needs --config with a run configuration or --model-path with a local model")
+    args = cfg["args"]
+    if len(args) < 2 or args[0] != "--model":
+        raise ValueError("MiniMax M2 expects --model first in the run configuration")
+    model = Path(args[1])
+    if not model.is_absolute():
+        model = Path(cfg.get("cwd") or ".") / model
+    if not model.is_file():
+        raise ValueError("MiniMax M2 model file not found")
+    if config_path and model_path and Path(model_path).resolve() != model.resolve():
+        raise ValueError("--model-path must name the same model file as --config")
+    pairs = dict(zip(args, args[1:]))
+    tokens = int(pairs.get("--context", 4096))
+    if context is not None and context != tokens:
+        raise ValueError("--context must match the MiniMax run configuration")
+    return cfg, model.resolve(), tokens, pairs.get("--tier", "auto")
+
+
 def run(a):
     try:
         cfg = config(a)

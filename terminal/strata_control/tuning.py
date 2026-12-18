@@ -781,6 +781,14 @@ def plan_tuning(engine: Path, backend: str, model: str, objective: str,
     flags = engine_flag_inventory(engine, wanted=dimension_flags() | _arm_flags())
     offered, excluded = validate_dimensions(backend, flags)
     held = set(hold)
+    if engine.name == "strata-minimax-m2":
+        # This engine spells an automatically sized pool "auto". A model
+        # fully resident in VRAM has no CPU or PCIe work to split.
+        from dataclasses import replace
+        if workload.get("minimax_tier") == "A":
+            held.update(("pcie_frac", "pool_workers"))
+        offered = [replace(d, values=("auto", 2, 4, 8, 12, 16), help="CPU expert worker threads")
+                   if d.id == "pool_workers" else d for d in offered]
     dimensions = [{"id": d.id, "values": list(d.values), "flags": list(d.flags), "help": d.help,
                    "benchmark_only": d.benchmark_only} for d in offered if d.id not in held]
     fixed = {d.id: ("held at the engine's own default" if d.benchmark_only else None)

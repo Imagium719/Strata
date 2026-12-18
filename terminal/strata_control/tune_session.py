@@ -122,6 +122,10 @@ def parse_facts(text: str) -> dict[str, Any]:
                 facts[key] = cast(found[-1])
             except ValueError:
                 pass
+    schedules = re.findall(r"MiniMax schedule ([^\r\n]+)", text)
+    if schedules:
+        for k, v in re.findall(r"(prefill_stages|pool_workers|cold_bytes|adaptive)=(\d+)", schedules[-1]):
+            facts["workers" if k == "pool_workers" else k] = int(v)
     if "workers" not in facts and "cpu_threads" in facts:
         facts["workers"] = facts["cpu_threads"]
     low = text.lower()
@@ -548,6 +552,9 @@ class WorkerSession:
             n = self.runs
             cfg = json.loads(json.dumps(self.base))
             cfg["args"] = list(args)
+            if cfg.get("arch") == "minimax-m2" and "--expert-profile-save" in args:
+                from tools.calibrate import minimax_read_only
+                cfg["args"] = minimax_read_only(args, cfg.get("cwd"))
             cenv = dict(cfg.get("env") or {})
             for k, v in env.items():
                 if v is None:
