@@ -36,6 +36,9 @@ def add_options(p):
                        help=f"use GPU at position {index} in --gpu for helper experts")
     p.add_argument("--expert-cache-remote-placement", choices=("stripe", "layer"), default="stripe")
     p.add_argument("--remote-expert-opt", action="store_true", help="reduce helper results before copying decode rows")
+    p.add_argument("--tier", choices=("auto", "A", "B", "C"),
+                   help="A requires VRAM, B allows RAM, C or auto can spill cold experts to disk")
+    p.add_argument("--ram-budget-mib", type=int, help="RAM for host experts, model staging and streamed KV")
     p.add_argument("--host-expert-mib", type=int, help="pinned expert budget, read colder weights from the model files")
     p.add_argument("--file-prefetch", type=int, metavar="K", help="use next-layer router lookahead for K experts")
     p.add_argument("--vram-elastic", action="store_true", help="release or restore expert VRAM between requests with /v1/vram")
@@ -205,13 +208,20 @@ def config(a, *, bundle=None, preview=False):
         if not 0 <= a.peer_reserve_mib <= 1048576 or (not helpers and a.peer_device is None):
             raise ValueError("--peer-reserve-mib expects 0..1048576 with a helper or peer")
         args.extend(["--peer-reserve-mib", str(a.peer_reserve_mib)])
+    if a.tier:
+        args.extend(["--tier", a.tier])
+    if a.ram_budget_mib is not None:
+        if not 1 <= a.ram_budget_mib <= 1048576:
+            raise ValueError("--ram-budget-mib expects 1..1048576 MiB")
+        args.extend(["--ram-budget-mib", str(a.ram_budget_mib)])
     if a.host_expert_mib is not None:
         if not 0 <= a.host_expert_mib <= 1048576:
             raise ValueError("--host-expert-mib expects 0..1048576 MiB")
         args.extend(["--host-expert-mib", str(a.host_expert_mib)])
     if a.file_prefetch is not None:
-        if a.host_expert_mib is None or not 0 <= a.file_prefetch <= 256:
-            raise ValueError("--file-prefetch needs --host-expert-mib and 0..256 experts")
+        auto = a.tier in ("auto", "C") or (not a.tier and a.ram_budget_mib is not None)
+        if (a.host_expert_mib is None and not auto) or not 0 <= a.file_prefetch <= 256:
+            raise ValueError("--file-prefetch needs a file tier and 0..256 experts")
         args.extend(["--file-prefetch", str(a.file_prefetch)])
     if a.vram_elastic:
         if helpers or a.peer_device is not None:
@@ -226,8 +236,8 @@ def config(a, *, bundle=None, preview=False):
             raise ValueError("--vram-reserve-mib expects 0..1048576 MiB")
         args.extend(["--vram-reserve-mib", str(a.vram_reserve_mib)])
     if a.vram_mib is not None:
-        if not 1 <= a.vram_mib <= 1048576:
-            raise ValueError("--vram-mib expects 1..1048576 MiB")
+        if not 1024 <= a.vram_mib <= 1048576:
+            raise ValueError("--vram-mib expects 1024..1048576 MiB")
         args.extend(["--vram-mib", str(a.vram_mib)])
     for name, upper, default in (("mib", 1048576, 0), ("slots", 4096, 4), ("min-tokens", 65536, 0),
                                  ("min-free-mib", 1048576, 2560), ("rewind-keep", 65536, 0)):

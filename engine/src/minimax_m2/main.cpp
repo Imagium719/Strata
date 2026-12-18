@@ -240,7 +240,12 @@ struct Model {
     int suffix = 0, lookup_t = Lookup::MaxRows;
     int parallel = 1, active_slot = 0;
     int outputs() const { return std::max(parallel, suffix ? lookup_t : 1); }
-    size_t vram_cap = 0, host_cap = size_t(-1);
+    size_t vram_cap = 0, host_cap = size_t(-1), ram_cap = size_t(-1);
+    std::string tier;
+    bool file_enabled = false;
+    bool auto_tier() const {
+        return tier == "auto" || tier == "C" || (tier.empty() && ram_cap != size_t(-1));
+    }
     int file_prefetch = 0;
     bool elastic = false;
     int segment_mib = 512, reserve_mib = 0;
@@ -349,7 +354,7 @@ void Model::load(const std::string& path, bool plan) {
     const uint64_t ne = count_experts;
     std::vector<std::string> suffixes{"_exps.weight"};
     const bool place_cold = !study && tensor_map.empty() && (!mixed || !cache_order.empty());
-    require(host_cap == size_t(-1) || place_cold,
+    require((host_cap == size_t(-1) && !auto_tier()) || place_cold,
             "file tier needs a MiniMax GGUF or an RP pack with --cache-order");
     if (mixed) {
         for (int j = 1; j <= BatchMoe::MaxGroups - 2; ++j) {
@@ -510,7 +515,7 @@ void Model::load(const std::string& path, bool plan) {
         }
         require(!(order >> extra) && order.eof(), "unexpected cache priority entries");
         std::cerr << "Using calibrated expert placement for " << hash << "\n";
-    } else if (!mixed && (n_cards != visible || host_cap != size_t(-1) || profile.enabled())) {
+    } else if (!mixed && (n_cards != visible || host_cap != size_t(-1) || auto_tier() || profile.enabled())) {
         // Standard GGUF has no RP calibration. Keep the original round-robin
         // placement and use the same order to assign its overflow to tiers.
         for (int e = 0; e < count_experts; ++e)
@@ -670,7 +675,36 @@ void Model::load(const std::string& path, bool plan) {
         std::cerr << "helper experts=" << remote << " bytes=" << before-host
                   << " host_buffers=" << file_buffers << " partial_sums=" << helper_config.reduce << "\n";
     }
+    if (tier == "A") require(!host, "tier A needs every expert in VRAM");
+    if (auto_tier() || ram_cap != size_t(-1)) {
+        // Cap the engine's large host allocations together. Reserve space
+        // for one cold layer per stage before assigning any rows to disk.
+        const size_t free = available();
+        const size_t budget = std::min(ram_cap, free > 6*GiB ? free-6*GiB : 0);
+        size_t overhead = host_kv + file_buffers + Readers*ReadSize;
+        require(budget >= overhead, "RAM budget cannot hold loading buffers and streamed KV");
+        if (host > std::min(host_cap, budget-overhead)) {
+            require(auto_tier(), "tier B needs more RAM for the experts outside VRAM");
+            for (int d = 0; d < n_cards; ++d) {
+                if (!cards[d].host_bytes) continue;
+                size_t peak = 0;
+                for (int i = cuts[d]; i < cuts[d+1]; ++i) {
+                    size_t cold = 0;
+                    for (auto& g : layers[i].groups)
+                        cold += (g.count-g.resident-g.remote)*g.layout.bytes;
+                    peak = std::max(peak, cold);
+                }
+                overhead += peak;
+                if (file_prefetch)
+                    overhead += size_t(cuts[d+1]-cuts[d])*Experts*Hidden*sizeof(uint16_t) + Top*Hidden*sizeof(float);
+            }
+            require(budget >= overhead, "RAM budget cannot hold staging for the file tier");
+        }
+        host_cap = std::min(host_cap, budget-overhead);
+    }
     if (host > host_cap) {
+        require(tier != "B", "tier B does not read experts from disk");
+        file_enabled = true;
         size_t used = 0;
         // One global order and one global RAM cap. Two stages need not own
         // equal amounts of hot data, especially with unequal expert widths.
@@ -709,6 +743,8 @@ void Model::load(const std::string& path, bool plan) {
         }
         require(host == used && host <= host_cap, "invalid RAM/file split");
     }
+    std::cerr << "MiniMax tier " << (file_enabled ? "C" : host ? "B" : "A")
+              << " host_experts=" << host << " host_kv=" << host_kv << " staging=" << file_buffers << "\n";
     const auto free_host = available(), minimum = host + file_buffers + host_kv + Readers * ReadSize + 4 * GiB;
     std::cerr << "Need " << double(host) / GiB << " GiB for host experts, available " << double(free_host) / GiB
               << " GiB\n";
@@ -1546,6 +1582,12 @@ int main(int argc, char** argv) try {
             model.helper_config.prefill_rows = number(value(), -1, Top*MaxBatch);
         } else if (arg == "--peer-adapt-swaps") {
             model.helper_config.adapt = number(value(), -1, Experts);
+        } else if (arg == "--tier") {
+            model.tier = value();
+            require(model.tier == "auto" || model.tier == "A" || model.tier == "B" || model.tier == "C",
+                    "--tier expects auto, A, B, or C");
+        } else if (arg == "--ram-budget-mib") {
+            model.ram_cap = MiB * number(value(), 1, 1048576);
         } else if (arg == "--host-expert-mib") {
             model.host_cap = MiB * number(value(), 0, 1048576);
         } else if (arg == "--file-prefetch") {
@@ -1635,7 +1677,8 @@ int main(int argc, char** argv) try {
             "--capture-pipeline requires --capture-context covering the pool and a batch up to 256");
     // Keep all layers' KV live so every chunk can pass to the next card immediately.
     if (model.capture_pipeline) model.stride = model.capture_context;
-    require(!model.file_prefetch || model.host_cap != size_t(-1), "--file-prefetch needs --host-expert-mib");
+    require(!model.file_prefetch || model.host_cap != size_t(-1) || model.auto_tier(),
+            "--file-prefetch needs --host-expert-mib, --tier auto or --tier C");
     require(!model.session_config.files || model.parallel == 1,
             "session files require a single slot");
     require(!model.session_config.enabled() || serve || plan, "conversation cache requires --serve or --plan");
@@ -1681,7 +1724,7 @@ int main(int argc, char** argv) try {
         std::cerr << "CPU decode workers=" << model.cpu_workers << " max_expert_bytes="
                   << model.cpu_limit << " prefill_limit=" << model.cpu_prefill << "\n";
     }
-    if (model.host_cap == size_t(-1)) std::cerr << "GGUF files closed. Starting inference.\n";
+    if (!model.file_enabled) std::cerr << "GGUF files closed. Starting inference.\n";
     else std::cerr << "Loader finished. File-tier weights stay mapped during inference.\n";
 #ifdef MM2_CALIBRATION
     if (replay_mode) {

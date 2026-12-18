@@ -72,6 +72,19 @@ class MiniMaxLaunch(unittest.TestCase):
             self.assertNotIn("--decode-graph", args)
             self.assertIn("--expert-cache-device1", args)
 
+    def test_memory_budget(self):
+        for tier in ("auto", "A", "B", "C"):
+            plan = self.cli("--model-path", str(self.root), "--gpu", "1,0", "--plan", "--tier", tier,
+                            "--vram-budget-gib", "18.5", "--ram-budget-gib", "24", "--cpu-coexec", "7",
+                            "--set", "vram-elastic=on", "--set", "vram-segment-mib=128")["plan"]
+            args = plan["minimax_m2"]["args"]
+            self.assertIn("--vram-elastic", args)
+            for flag, v in [("--tier", tier), ("--vram-mib", "18944"), ("--ram-budget-mib", "24576"),
+                            ("--cpu-experts", "7"), ("--vram-segment-mib", "128")]:
+                self.assertEqual(args[args.index(flag)+1], v)
+        self.cli("--model-path", str(self.root), "--plan", "--vram-budget-gib", "10",
+                 "--set", "vram-mib=3072", ok=False)
+
     def test_split_gguf(self):
         # Shard 1 can contain only metadata. Use synthetic directories with
         # tiny placeholder tensors. The native planner checks the real shapes.

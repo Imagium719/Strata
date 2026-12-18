@@ -185,17 +185,17 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
                         "when the RAM holds it. The kquants builds and GSQ-RCO-IQ3_S: default (their own table) or bf16 (full precision, 41 GB more download; kept for later runs). "
                         "The build (Compact, Balanced, Ultra) is the model name: --model Balanced")
     g.add_argument("--tier", type=_tier, metavar="auto|A|B|C",
-                   help="Ling-3.2-Air only: where its experts live. auto (the default) lets Strata choose from your video memory, RAM and disk; A = all in video memory, "
+                   help="Ling-3.2-Air or MiniMax M2.7: where experts live. auto lets Strata choose using video memory, RAM and disk; A = all in video memory, "
                         "B = the hot ones in video memory and the rest in RAM, C = the rest read from the SSD (slow)")
-    g.add_argument("--vram-budget-gib", type=_positive_float, metavar="N", help="Ling-3.2-Air only: use at most N GiB of the card (default: what is free)")
-    g.add_argument("--ram-budget-gib", type=_positive_float, metavar="N", help="Ling-3.2-Air only: let the engine hold at most N GiB of RAM (default: the available RAM less 6 GiB)")
+    g.add_argument("--vram-budget-gib", type=_positive_float, metavar="N", help="Ling-3.2-Air or MiniMax M2.7: use at most N GiB per card (default: what is free)")
+    g.add_argument("--ram-budget-gib", type=_positive_float, metavar="N", help="Ling-3.2-Air or MiniMax M2.7: allow N GiB for weights, staging and host KV. With MiniMax this allows disk reads unless tier A or B is set")
     g.add_argument("--turbo-ssd", action="store_true",
                    help="Ling-3.2-Air tier C only: faster, may change answers. The engine skips a cold expert read from the SSD once the experts in memory cover enough of the "
                         "routing weight. Off unless you ask")
     g.add_argument("--expert-skip", choices=("off", "medium"), metavar="LEVEL",
                    help="Ling-3.2-Air only: medium = faster, slightly less exact (about 1 word in 60 differs): the engine leaves out an expert that carries little of a token's routing weight. "
                         "Offered on every Ling engine except the Mac's. Off unless you ask")
-    g.add_argument("--cpu-coexec", type=_parallel, metavar="N", help="Ling-3.2-Air only: N CPU threads work on the experts that are not on the card (answers stay identical; off unless you ask)")
+    g.add_argument("--cpu-coexec", type=_parallel, metavar="N", help="Ling-3.2-Air or MiniMax M2.7: N CPU threads for experts outside VRAM (off by default)")
     g.add_argument("--speed", metavar="WORD", help=argparse.SUPPRESS)                # DeepSeek (no longer run): accepted, answered in plain words
     g.add_argument("--full-quality", action="store_true", help=argparse.SUPPRESS)    # DeepSeek (no longer run): accepted, answered in plain words
     g.add_argument("--gpu", metavar="LIST", help="graphics card numbers to use, e.g. 0 or 0,1 (default: the engine's choice). "

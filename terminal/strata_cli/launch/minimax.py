@@ -55,7 +55,7 @@ def check(runner):
             raise ValueError("MiniMax M2.7 can draft from the prompt with --set suffix-draft=4")
         if s.drafting == "off" and "--suffix-draft" in s.extra:
             raise ValueError("Remove --drafting off to use suffix drafting")
-        if (s.split_engine == "on" or s.tier or s.vram_budget or s.ram_budget or s.expert_skip
+        if (s.split_engine == "on" or s.expert_skip
                 or s.resident_experts or s.turbo_ssd or s.pack_path or s.expert_vram or s.dfly_model
                 or s.loop or s.ple or s.draft_tokens):
             raise ValueError("Use MiniMax options with --set. See strata minimax-m2 --help")
@@ -96,6 +96,14 @@ def config(s, pack, *, preview=False):
     if s.engine_path:
         argv.append(f"--exe={Path(s.engine_path).expanduser()}")
     options = {"--decode-graph": "on", **helpers, **s.extra}
+    for flag, value in (("--tier", s.tier), ("--vram-mib", s.vram_budget), ("--ram-budget-mib", s.ram_budget)):
+        if value is None:
+            continue
+        if flag in options:
+            raise ValueError(f"Use only one setting for {flag}")
+        if flag != "--tier" and not 0 < value <= 1024:
+            raise ValueError("Choose at most 1024 GiB for each MiniMax memory budget")
+        options[flag] = value if flag == "--tier" else str(int(value*1024))
     reserved = {"--model-path", "--gpu", "--context", "--kv", "--port", "--thinking", "--parallel",
                 "--exe", "--plan", "--print-config", "--log"}
     env = {}

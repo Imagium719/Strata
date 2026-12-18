@@ -513,6 +513,8 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
     speed as one warning when the model is not all in video memory, the --turbo-ssd note (faster, may change answers), and a plain line for a Ling-only flag given to another
     model.  Never an error: recommend, never force."""
     out: list[Notice] = []
+    if s.family == "minimax-m2":
+        return out  # This engine checks its own tiers and budgets.
     is_ling = s.family == "ling-3.2-air"
     chose = [n for n, v in (("--thinking", s.thinking if s.family not in (QWEN4_FAMILY, "minimax-m2") else None), ("--tier", s.tier if s.tier not in (None, "auto") else None), ("--vram-budget-gib", s.vram_budget),
                             ("--ram-budget-gib", s.ram_budget), ("--turbo-ssd", s.turbo_ssd or None)) if v]
@@ -831,7 +833,7 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
             parts.append(f"--loop {s.loop}")
         if s.ple:
             parts.append(f"--ple {s.ple}")
-        if s.tier and s.tier != "auto":
+        if s.tier and (s.tier != "auto" or s.family == "minimax-m2"):
             parts.append(f"--tier {s.tier}")
         if s.vram_budget:
             parts.append(f"--vram-budget-gib {s.vram_budget:g}")
