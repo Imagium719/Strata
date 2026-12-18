@@ -64,6 +64,14 @@ class MiniMax(unittest.TestCase):
             a.pcie_frac = "auto"
             with self.assertRaises(ValueError):
                 launcher.config(a)
+            for size in ("auto", "auto:2048", "8192"):
+                setting = parser.parse_args(["minimax-m2", "--model-path", folder, "--prefill", size])
+                parsed = server.engine_args(launcher.config(setting))
+                self.assertEqual(parsed[parsed.index("--prefill-batch") + 1], size)
+            for size in ("auto:8193", "auto:", "foo:2048", "auto:0", "8193"):
+                setting.prefill_batch = size
+                with self.assertRaises(ValueError):
+                    launcher.config(setting)
             opts = ["--cpu-experts", "auto", "--pcie-frac", "auto", "--cpu-prefill", "3", "--prefill-pipe", "auto"]
             a = parser.parse_args(["minimax-m2", "--model-path", folder, *opts])
             self.assertEqual(server.engine_args(launcher.config(a))[-len(opts):], opts)

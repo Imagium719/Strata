@@ -16,7 +16,7 @@ namespace {
 using namespace mm2;
 namespace K = strata::kernels;
 using Byte = unsigned char;
-constexpr int Rows = MaxBatch, Cold = 40;
+constexpr int Rows = 1024, Cold = 40;
 void check(cudaError_t status) {
     if (status != cudaSuccess) {
         std::fprintf(stderr, "%s\n", cudaGetErrorString(status));
@@ -93,7 +93,7 @@ void test(int down) {
         check(cudaEventCreate(ev));
     for (auto [rows, first, available] :
          {std::array{1, 0, 8}, {5, Cold, 8}, {37, 0, 17}, {11, 34, 16}, {128, 0, Experts}, {256, 0, Experts},
-          {511, 0, Experts}, {512, Cold, 8}, {MaxBatch, 0, Experts}}) {
+          {511, 0, Experts}, {512, Cold, 8}, {Rows, 0, Experts}}) {
         std::vector<int> ids(rows * Top);
         int count[Experts]{};
         for (int t = 0; t < rows; ++t) {
@@ -168,7 +168,7 @@ void test(int down) {
 
 // The fourth slot of the first transfer uses the upper group's byte stride.
 // Compare that boundary and subsequent staging-buffer reuse with all-GPU work.
-void mixed(int gu, int down, int width, bool mma = false) {
+void mixed(int gu, int down, int width, bool mma = false, int cap = Rows) {
     constexpr int N = 16;
     auto low = K::native_expert_layout(gu, down, Hidden, width);
     auto high = K::native_expert_layout(18, 18, Hidden, Ffn);
@@ -200,8 +200,8 @@ void mixed(int gu, int down, int width, bool mma = false) {
     }
     check(cudaMemcpy(resident, pinned, bytes, cudaMemcpyHostToDevice));
     auto staging = alloc<Byte>(Top * high.bytes);
-    auto x = alloc<float>(Rows * Hidden), w = alloc<float>(Rows * Top), out = alloc<float>(Rows * Hidden);
-    std::vector<float> inputs(Rows * Hidden), weights(Rows * Top);
+    auto x = alloc<float>(cap * Hidden), w = alloc<float>(cap * Top), out = alloc<float>(cap * Hidden);
+    std::vector<float> inputs(cap * Hidden), weights(cap * Top);
     std::uniform_real_distribution<float> unit(-1, 1);
     for (auto& value : inputs) value = unit(rng);
     for (auto& value : weights) value = (1.f + unit(rng)) / Top;
@@ -210,8 +210,8 @@ void mixed(int gu, int down, int width, bool mma = false) {
     cudaStream_t stream;
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     BatchMoe batched;
-    batched.init(Rows, staging, high.bytes, mma);
-    for (int rows : {1, 17, 128, 255, 256, Rows}) {
+    batched.init(cap, staging, high.bytes, mma);
+    for (int rows : {1, 17, 128, 255, 256, cap}) {
         std::vector<int> ids(rows * Top);
         for (int t = 0; t < rows; ++t) {
             for (int j = 0; j < Top; ++j)
@@ -262,7 +262,7 @@ void mixed(int gu, int down, int width, bool mma = false) {
             CpuExperts owner(3, high.bytes);
             owner.prepare(low);
             owner.prepare(high);
-            CpuExperts prompt(owner, Rows, Top);
+            CpuExperts prompt(owner, cap, Top);
             BatchMoe::Locations empty{};
             const BatchMoe::Range ranges[] = {{low, empty, host[0], N}, {high, empty, host[1], N}};
             for (int pct : {70, 100}) {
@@ -349,6 +349,13 @@ void test_mma() {
 int main(int argc, char** argv) {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) return 77;
+    if (argc == 2 && !std::strcmp(argv[1], "--largest")) {
+        size_t room, total;
+        check(cudaMemGetInfo(&room, &total));
+        if (room < (4ull << 30)) return 77;
+        mixed(16, 16, 256, true, MaxBatch);
+        return 0;
+    }
     if (argc == 2 && !std::strcmp(argv[1], "--mma-only")) {
         test_mma();
         return 0;

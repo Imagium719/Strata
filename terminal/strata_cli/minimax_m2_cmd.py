@@ -25,7 +25,8 @@ def add_options(p):
                    help="KV cache format (default q8_0)")
     p.add_argument("--kv-resident", type=int, metavar="TOKENS",
                    help="VRAM budget for KV in equivalent tokens. Stream whole layers beyond it from RAM")
-    p.add_argument("--prefill-batch", type=int, default=1024, help="tokens per prompt chunk")
+    p.add_argument("--prefill-batch", "--prefill", default=1024, metavar="N|auto[:N]",
+                   help="1..8192 tokens per prompt chunk, or auto to borrow expert slots during prefill")
     p.add_argument("--peer-device", type=int, help="use the last GPU in --gpu as a peer (zero-based position)")
     p.add_argument("--peer-slots", type=int, default=0, help="peer expert limit, 0 to fill available space")
     p.add_argument("--peer-reserve-mib", type=int, default=600, help="free VRAM to keep per helper")
@@ -113,8 +114,13 @@ def config(a, *, bundle=None, preview=False):
     if not 1 <= len(gpu) <= 6 or min(gpu) < 0 or len(gpu) != len(set(gpu)):
         raise ValueError("choose 1 to 6 distinct nonnegative GPU indices")
     ctx = int(info["context"]) if a.context is None else a.context
-    if not 256 <= ctx <= 65536 or not 1 <= a.prefill_batch <= 1024 or not 1 <= a.port <= 65535:
-        raise ValueError("expected context 256..65536, prefill batch 1..1024 and port 1..65535")
+    raw_batch = str(a.prefill_batch)
+    size = "8192" if raw_batch == "auto" else raw_batch.removeprefix("auto:")
+    if not size.isascii() or not size.isdigit():
+        raise ValueError("--prefill expects a number, auto or auto:N")
+    batch = int(size)
+    if not 256 <= ctx <= 65536 or not 1 <= batch <= 8192 or not 1 <= a.port <= 65535:
+        raise ValueError("expected context 256..65536, prefill batch 1..8192 and port 1..65535")
     args = ["--model", str(model)]
     if not pack.shards:
         args.extend(["--cache-order", str(order)])
@@ -145,12 +151,12 @@ def config(a, *, bundle=None, preview=False):
         args.extend(["--kv-resident", str(a.kv_resident)])
     if a.decode_graph:
         args.append("--decode-graph")
-    if not 1 <= a.parallel <= min(8, a.prefill_batch):
+    if not 1 <= a.parallel <= min(8, batch):
         raise ValueError("--parallel expects 1..8 within --prefill-batch")
     if a.parallel > 1:
         args.extend(["--parallel", str(a.parallel)])
     if a.suffix_draft is not None:
-        if not 3 <= a.suffix_draft <= 32 or not 2 <= a.lookup_max_t <= min(8, a.prefill_batch):
+        if not 3 <= a.suffix_draft <= 32 or not 2 <= a.lookup_max_t <= min(8, batch):
             raise ValueError("--suffix-draft expects 3..32, --lookup-max-t expects 2..8 within --prefill-batch")
         args.extend(["--suffix-draft", str(a.suffix_draft), "--lookup-max-t", str(a.lookup_max_t)])
     if a.cpu_experts is not None:

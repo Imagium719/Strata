@@ -66,6 +66,14 @@ void BatchMoe::init(int max_rows, unsigned char* staging, size_t biggest, bool f
     checked(cudaMalloc(&scratch_, scratch_bytes_));
 }
 
+void BatchMoe::swap_workspace(Workspace& w) {
+    std::swap(quant_, w.quant);
+    std::swap(scratch_, w.scratch);
+    std::swap(parts_, w.parts);
+    std::swap(scratch_bytes_, w.scratch_bytes);
+    std::swap(capacity_, w.rows);
+}
+
 BatchMoe::~BatchMoe() {
     if (card_ < 0) return;
     int previous = 0;

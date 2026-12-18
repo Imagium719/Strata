@@ -1,5 +1,6 @@
 // MiniMax M2.7 shape engine for UD-Q4_K_M and mixed-width RP expert packs.
 #include "batch_moe.hpp"
+#include "prompt_buffers.hpp"
 #include "cpu_experts.hpp"
 #include "decode_graph.hpp"
 #include "decode_rows.hpp"
@@ -146,7 +147,7 @@ struct Counters {
     }
 };
 
-struct Card {
+struct Card : PromptBuffers {
     std::mutex lock;
     Residency banks[BatchMoe::MaxGroups];
     BatchMoe moe;
@@ -167,14 +168,12 @@ struct Card {
         GPU(cudaMalloc(&p, n * sizeof(T)));
         return p;
     }
-    float *x, *norm, *q, *k, *v, *att, *tmp, *logits, *weights, *parts;
-    float *attention_scratch = nullptr, *rotated_q = nullptr;
-    std::span<float> prefill_work;
-    Byte *quant, *scratch, *staging;
-    int *positions, *ids, *indices, *tokens, *groups;
+    float *parts, *attention_scratch = nullptr;
+    Byte *scratch, *staging;
+    int *indices, *tokens, *groups;
     unsigned long long* pointers;
     unsigned long long host_pointers[Top];
-    void init(int id, size_t biggest, int capacity, int stride, int output_rows, Kv mode, bool fast_experts) {
+    void init(int id, size_t biggest, int capacity, int max_rows, int stride, int output_rows, Kv mode, bool fast_experts) {
         GPU(cudaSetDevice(id));
         cudaDeviceProp prop{};
         GPU(cudaGetDeviceProperties(&prop, id));
@@ -182,23 +181,12 @@ struct Card {
                 "wrong GPU for this build, rebuild with -DCMAKE_CUDA_ARCHITECTURES=" +
                     std::to_string(prop.major * 10 + prop.minor));
         GPU(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-        selected.resize(capacity * Top);
-        gates.resize(capacity * Top);
-        pos_table.resize(capacity * ((Q + KV) / Head));
-        x = allocate<float>(capacity * Hidden);
-        norm = allocate<float>(capacity * Hidden);
-        q = allocate<float>(capacity * Q);
-        k = allocate<float>(capacity * KV);
-        v = allocate<float>(capacity * KV);
-        att = allocate<float>(capacity * Q);
+        selected.resize(max_rows * Top);
+        gates.resize(max_rows * Top);
+        pos_table.resize(max_rows * ((Q + KV) / Head));
+        dense(capacity, output_rows, [&](size_t n) { return allocate<Byte>(n); });
         if (stride > ShortContext) attention_scratch = allocate<float>(AttentionScratch);
-        tmp = allocate<float>(capacity * Hidden);
-        logits = allocate<float>(std::max(output_rows * Vocab, capacity * Experts));
-        weights = allocate<float>(capacity * Top);
         parts = allocate<float>(Top * Hidden);
-        positions = allocate<int>(pos_table.size());
-        ids = allocate<int>(capacity * Top);
-        quant = allocate<Byte>(capacity * Q / 32 * 36);
         scratch = allocate<Byte>(K::native_expert_scratch_bytes(Top, Ffn));
         pointers = allocate<unsigned long long>(Top);
         indices = allocate<int>(Top + 1);
@@ -211,12 +199,7 @@ struct Card {
         GPU(cudaMemset(tokens, 0, Top * sizeof(int)));
         staging = allocate<Byte>(Top * biggest);
         moe.init(capacity, staging, biggest, fast_experts);
-        prefill_work = moe.workspace();
-        if (mode == Kv::Q4) {
-            auto storage = prefill_work.last(size_t(capacity)*Q);
-            rotated_q = storage.data();
-            prefill_work = prefill_work.first(prefill_work.size() - storage.size());
-        }
+        share_attention(moe.workspace(), capacity, mode);
         GPU(cudaStreamSynchronize(nullptr));
     }
 };
@@ -290,6 +273,8 @@ struct Model {
     float* final_norm = nullptr;
     int eos = -1;
     int capacity = 1;
+    bool auto_prefill = false;
+    int permanent_rows() const { return auto_prefill ? std::min(capacity, 256) : capacity; }
     std::string tensor_map, cache_order;
     ExpertProfile profile;
     void save_profile(bool closing);
@@ -312,6 +297,8 @@ struct Model {
     void decode(const DecodeRows& group, std::vector<float>& scores);
     void forward(const int* ids, int length, int start, int batch, std::vector<float>* scores, bool prompt,
                  StudyRequest* req = nullptr, const std::function<void(int)>& progress = {});
+    void chunks(const int* ids, int length, int start, int batch, std::vector<float>* scores, bool prompt,
+                StudyRequest* req, const std::function<void(int)>& progress);
     Counters take_stats() {
         Counters out;
         for (auto& c : cards) {
@@ -556,7 +543,7 @@ void Model::load(const std::string& path, bool plan) {
     std::vector<size_t> budgets(n_cards);
     for (int d = 0; d < n_cards; d++) {
         Card& c = cards[d];
-        c.init(d, biggest, capacity, stride, d + 1 == n_cards ? outputs() : 0,
+        c.init(d, biggest, permanent_rows(), capacity, stride, d + 1 == n_cards ? outputs() : 0,
                mode, fast_experts);
         if (device_greedy && d + 1 == n_cards) {
             head_pick.scratch = c.allocate<Byte>(GreedyHead::bytes());
@@ -1306,6 +1293,8 @@ void Model::decode(const DecodeRows& group, std::vector<float>& scores) {
         stage(d, group.token.data(), 0, n, bridge.data(), &scores, false, nullptr, -1, -1, 0, &group);
 }
 
+#include "prefill_loan.inc"
+
 // Each stage owns its card and KV slice. A later chunk can use the stage once
 // the preceding chunk has left it. Only the final row needs vocabulary logits.
 void Model::forward(const int* ids, int length, int start, int batch, std::vector<float>* scores, bool prompt,
@@ -1315,6 +1304,23 @@ void Model::forward(const int* ids, int length, int start, int batch, std::vecto
         batch = schedule.batch(length, batch, n_cards);
         std::cerr << "pipeline prompt=" << length << " chunk=" << batch << " ratio=" << schedule.cost << "\n";
     }
+    if (auto_prefill && prompt && !req && std::min(batch, length) > permanent_rows()) {
+        PrefillLoan loan{*this};
+        try {
+            batch = loan.fit(std::min(length, batch));
+            chunks(ids, length, start, batch, scores, prompt, req, progress);
+        } catch (...) {
+            loan.release();
+            throw;
+        }
+        loan.release();
+        return;
+    }
+    chunks(ids, length, start, batch, scores, prompt, req, progress);
+}
+
+void Model::chunks(const int* ids, int length, int start, int batch, std::vector<float>* scores, bool prompt,
+                   StudyRequest* req, const std::function<void(int)>& progress) {
     std::vector<float> bridge(size_t(length) * Hidden);
     if (length > stride) {
         // Only an isolated, complete prefill may discard finished layers' KV. The
@@ -1517,7 +1523,7 @@ int main(int argc, char** argv) try {
     // This affects only this standalone process. Honor an external override.
     require(setenv("STRATA_KQ_SPLIT", "1", 0) == 0, "cannot select K-quant kernels");
     require(argc >= 3, "usage: strata-minimax-m2 --serve --model MODEL | MODEL --plan | --study [--kv-pool N] [--study-lanes N] [--capture-context N] [--capture-pipeline] | --chat [--context N] | N_NEW [--batch 1..1024] "
-                       "[--cpu-experts WORKERS|auto] [--pcie-frac FRAC|auto] [--cpu-prefill 1..8] [--prefill-pipe auto|RATIO] [--cpu-expert-kib MAX] [--cpu-expert-pct PERCENT] [--adaptive] [--rp-cache] [--vram-mib N] [--balance-layers] [--kv f16|q8_0|q4_0|k8v4] [--kv-resident TOKENS] [--cache-order FILE] [--compare] "
+                       "[--cpu-experts WORKERS|auto] [--pcie-frac FRAC|auto] [--cpu-prefill 1..8] [--prefill N|auto[:N]] [--prefill-pipe auto|RATIO] [--cpu-expert-kib MAX] [--cpu-expert-pct PERCENT] [--adaptive] [--rp-cache] [--vram-mib N] [--balance-layers] [--kv f16|q8_0|q4_0|k8v4] [--kv-resident TOKENS] [--cache-order FILE] [--compare] "
                        "[--fast-projections] [--fast-attention] [--fast-experts] [--split-decode] [--decode-graph] [--route-stats NEW.csv] "
 #ifdef MM2_EXPERT_OFFSETS
                        "[--expert-offsets FILE] "
@@ -1699,9 +1705,11 @@ int main(int argc, char** argv) try {
             require(plan || model.study, "--kv-pool requires --study or --plan");
             model.stride = number(value(), Context, ChatLimit);
             model.study = true;
-        } else if (arg == "--batch" || arg == "--prefill-batch")
-            model.capacity = number(value(), 1, MaxBatch);
-        else if (arg == "--fast-projections")
+        } else if (arg == "--batch" || arg == "--prefill-batch" || arg == "--prefill") {
+            const std::string size = value();
+            model.auto_prefill = size == "auto" || size.starts_with("auto:");
+            model.capacity = size == "auto" ? MaxBatch : number(model.auto_prefill ? size.substr(5) : size, 1, MaxBatch);
+        } else if (arg == "--fast-projections")
             model.fast_projections = true;
         else if (arg == "--adaptive")
             model.adaptive = true;
@@ -1733,6 +1741,10 @@ int main(int argc, char** argv) try {
 #endif
     const char* greedy = std::getenv("STRATA_MM2_GPU_GREEDY");
     model.device_greedy = model.decode_graph && (!greedy || std::string_view(greedy) != "0");
+    if (model.auto_prefill) {
+        require((chat || plan || check_steps) && !model.study, "--prefill auto requires chat, serve or plan");
+        model.capacity = std::min(model.capacity, model.stride);
+    }
     require(!check_steps || check_steps < model.stride, "slot check exceeds the context");
     require(model.parallel == 1 || ((serve || plan || check_steps) && !model.study && !model.capture_context &&
                 model.capacity >= model.parallel), "--parallel needs --serve and --prefill-batch at least the slot count");

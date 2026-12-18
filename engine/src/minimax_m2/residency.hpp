@@ -48,6 +48,12 @@ class Residency {
     void release_segment();
     void restore_segment();
 
+    // Use an entire tail of live, contiguous slots as temporary prefill
+    // storage. Their experts remain callable from the pinned backup.
+    size_t loan_cost(size_t bytes) const;
+    unsigned char* lend(size_t bytes);
+    void reclaim();
+
     // The caller owns the pinned complements until the end of inference.
     void bind_host(int layer, unsigned char* base, std::span<unsigned char* const> staging = {},
                    std::span<const unsigned char> helpers = {});
@@ -81,6 +87,7 @@ class Residency {
         int begin, end;
         std::unique_ptr<unsigned char, FreePinned> copy;
     };
+    Segment loan_{};
     std::vector<Segment> released_;
     void update_segment(const Segment& segment, bool restore);
     struct Scratch {

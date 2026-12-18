@@ -16,6 +16,7 @@ Residency::~Residency() {
     int old = -1;
     cudaGetDevice(&old);
     if (old != gpu_) cudaSetDevice(gpu_);
+    loan_ = {};
     released_.clear();
     cache_.close();
     for (auto& [bytes, scratch] : scratch_)
@@ -108,7 +109,7 @@ bool Residency::full(int layer) const {
 }
 
 size_t Residency::parked_bytes() const {
-    size_t total = 0;
+    size_t total = loan_.mapped;
     for (const auto& part : released_) total += cache_.bytes_of(part.end)-cache_.bytes_of(part.begin);
     return total;
 }
@@ -139,7 +140,47 @@ void Residency::update_segment(const Segment& part, bool restore) {
     }
 }
 
+// Keep a zero boundary between weights and writable scratch, including
+// while a vectorized projection reads the preceding expert's last row.
+constexpr size_t Guard = 512;
+
+size_t Residency::loan_cost(size_t bytes) const {
+    const auto live = size_t(cache_.bytes());
+    if (loan_.copy || !bytes || bytes > live || live - bytes < Guard) return 0;
+    return live - cache_.bytes_of(cache_.slots_within(live - bytes - Guard));
+}
+
+unsigned char* Residency::lend(size_t bytes) {
+    const auto cost = loan_cost(bytes);
+    if (!cost) throw std::logic_error("invalid prefill loan");
+    const int begin = int(cache_.slots_within(cache_.bytes() - cost));
+    unsigned char* copy = nullptr;
+    const auto rc = cudaMallocHost(&copy, cost);
+    if (rc == cudaErrorMemoryAllocation) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    checked(rc);
+    Segment part{cost, 0, begin, slots(), {}};
+    part.copy.reset(copy);
+    auto* device = cache_.device_slot(begin);
+    checked(cudaMemcpy(copy, device, cost, cudaMemcpyDeviceToHost));
+    checked(cudaMemset(device, 0, Guard));
+    checked(cudaStreamSynchronize(nullptr));
+    update_segment(part, false);
+    loan_ = std::move(part);
+    return device + Guard;
+}
+
+void Residency::reclaim() {
+    if (!loan_.copy) throw std::logic_error("no prefill loan");
+    checked(cudaMemcpy(cache_.device_slot(loan_.begin), loan_.copy.get(), loan_.mapped, cudaMemcpyHostToDevice));
+    update_segment(loan_, true);
+    loan_ = {};
+}
+
 void Residency::release_segment() {
+    if (loan_.copy) throw std::logic_error("active prefill loan");
     if (!segmented() || !mapped()) throw std::logic_error("no mapped VRAM segment");
     const size_t keep = ((mapped()-1)/cache_.segment_bytes())*cache_.segment_bytes();
     const size_t bytes = shrink_cost();
@@ -161,6 +202,7 @@ void Residency::release_segment() {
 }
 
 void Residency::restore_segment() {
+    if (loan_.copy) throw std::logic_error("active prefill loan");
     if (released_.empty()) throw std::logic_error("no parked VRAM segment");
     const auto& part = released_.back();
     std::string err;
@@ -182,7 +224,7 @@ int Residency::observe(int layer, const int* ids, int count, cudaStream_t stream
                        Helpers* helpers, int* peer_swaps) {
     if (!adaptive_ || count == 0) return 0;
     auto& l = layers_.at(layer - first_);
-    if (!l.bound || !ids || count < 0 || count > Context)
+    if (!l.bound || !ids || count < 0 || count > MaxBatch)
         throw std::invalid_argument("invalid M2 route batch");
     const bool can_swap_peer = helpers && peer_swaps && *peer_swaps > 0;
     if ((!l.plan.resident && !can_swap_peer) || l.plan.resident == l.plan.count) return 0;

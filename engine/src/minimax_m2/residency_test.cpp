@@ -74,6 +74,21 @@ int main() try {
         }
     }
 
+    verify(r);
+    check(!r.loan_cost(0) && !r.loan_cost(size_t(-1)), "invalid prefill loan");
+    for (size_t need : {1u, 777u, 131072u}) {
+        const auto cost = r.loan_cost(need);
+        check(cost >= need + 512, "loan lacks boundary guard");
+        auto* work = r.lend(need);
+        check(work && !r.loan_cost(1) && !r.full(Layers-1) && r.parked_bytes() == cost, "loan not active");
+        check(!r.loading_device(Layers-1, 223) && r.loading_host(Layers-1, 223), "missing backup");
+        gpu(cudaMemset(work, 0xff, need));
+        gpu(cudaStreamSynchronize(nullptr));
+        r.reclaim();
+        check(!r.parked_bytes() && r.full(Layers-1), "loan not returned");
+        verify(r);
+    }
+
     // A single repeated miss among seven high-frequency resident experts.
     auto feed = [&](int i, int hot, int count) {
         std::vector<int> ids;

@@ -84,7 +84,7 @@ struct PromptSchedule {
             // This adapter stages only the cold experts that were selected.
             // Never add an extra weight pass just to even out a short tail.
             const char* v = std::getenv("STRATA_PREFILL_STREAM_MIN");
-            const int64_t floor = v && *v ? std::max(0LL, std::atoll(v)) : MaxBatch;
+            const int64_t floor = v && *v ? std::max(0LL, std::atoll(v)) : 1024;
             return int(strata::prefill::pipeline_even_chunk(tokens, cap, floor));
         }
         const int64_t floor = strata::prefill::pipeline_floor(automatic && !streaming && stages == 4 ? 256 : 512);

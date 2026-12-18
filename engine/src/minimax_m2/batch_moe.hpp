@@ -41,6 +41,15 @@ struct BatchMoe {
     // One instance per GPU. Reuses the existing Top * biggest byte decode staging area.
     void init(int max_rows, unsigned char* staging, size_t biggest, bool fast_experts = false);
 
+    struct Workspace {
+        unsigned char *quant = nullptr, *scratch = nullptr;
+        float* parts = nullptr;
+        size_t scratch_bytes = 0;
+        int rows = 0;
+    };
+    // Only while all streams that reference this stage are idle.
+    void swap_workspace(Workspace& alternate);
+
     // Temporary output for a single MoE call. Attention may borrow it between
     // calls on the same CUDA stream while the stage owns the card lock.
     std::span<float> workspace() const { return {parts_, size_t(capacity_) * Top * Hidden}; }
