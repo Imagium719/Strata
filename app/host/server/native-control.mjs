@@ -742,7 +742,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
  function unloadsRunning(args){return instances.size>0&&args?.multiple!==true;}
  async function draftPlan(args,configFile,{noSplit=false}={}){
   if(!packaged||typeof control.draftingPlan!=='function')return null;
-  try{const c0=readJson(configFile),q4Df2=isQwen4(c0)&&(args?.values?.q4_mtp==='dflash2'||args?.values?.drafting==='dflash2'||(args?.values?.q4_mtp===undefined&&args?.values?.drafting===undefined&&String(c0?.drafting??'').toLowerCase()==='dflash2'));if(isLing32(c0)||(isQwen4(c0)&&!q4Df2))return null;}catch{/* Ling-3.2-Air: no Qwen draft pack either, its draft layer is the MTP sidecar */}try{if(isHy4Gguf(readJson(configFile)))return null;}catch{/* an unreadable file is the plan's own business */}   /* a Hy4-Flash GGUF drafts with its built-in MTP: no DFlash 2 / Qwen draft pack to fetch or plan */
+  try{const c0=readJson(configFile),q4Df2=isQwen4(c0)&&(args?.values?.q4_mtp==='dflash2'||args?.values?.drafting==='dflash2'||(args?.values?.q4_mtp===undefined&&args?.values?.drafting===undefined&&String(c0?.drafting??'').toLowerCase()==='dflash2'));if(isMiniMax(c0))return null;if(isLing32(c0)||(isQwen4(c0)&&!q4Df2))return null;}catch{/* Ling-3.2-Air: no Qwen draft pack either, its draft layer is the MTP sidecar */}try{if(isHy4Gguf(readJson(configFile)))return null;}catch{/* an unreadable file is the plan's own business */}   /* a Hy4-Flash GGUF drafts with its built-in MTP: no DFlash 2 / Qwen draft pack to fetch or plan */
   const asked=args.values?.drafting!==undefined?args.values.drafting:(args.values?.q4_mtp==='dflash2'?'dflash2':undefined);
   try{return await withPlanFile(args,configFile,planFile=>control.draftingPlan({configPath:planFile,...(asked===undefined?{}:{mode:asked===null?'auto':asked}),...(noSplit?{noSplit:true}:{}),...(unloadsRunning(args)?{unloading:true}:{})}));}catch{return null;}
  }
@@ -1019,7 +1019,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   /* Read pictures is on and the picture files are not here: the Load fetches those files (about 0.9 GB, once) and nothing else of the model, then goes on. No internet: the model loads without pictures and the page says so. */
   let picturesNote=null;{const got=await ensurePictures(job,args,configFile,config,{missing:entry.picturesMissing===true});if(job.state!=='running')return;config=got.config;args=got.args;picturesNote=got.note;}
   /* One drafter per run (strata_control/drafting.py): switching to the MTP on a model set up for DFlash2 fetches the layer once, here; DFlash2 is fetched below. */
-  let drafts=isMiniMax(config)?null:await draftPlan(args,configFile),noSplit=false;
+  let drafts=await draftPlan(args,configFile),noSplit=false;
   /* Auto-repair on Load (0.2.32): a missing draft layer that Auto means to use here is fetched in this Load, whatever button started it; a Load that names another drafter choice does not */
   /* draftPlan asks Control nothing for a Qwen4 model whose drafter is not DFlash2, so the repair asks its own plan (qwen4RepairPlan); a Load whose Drafting menu says Auto (values.drafting / q4_mtp 'auto') is Auto, as a Load that carries no choice */
   const q4RepairAsked=packaged&&isQwen4(config)&&qwen4MtpChoice(config)==='auto'&&loadSaysAuto(args.values?.q4_mtp)&&loadSaysAuto(args.values?.drafting);
