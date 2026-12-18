@@ -1,0 +1,1184 @@
+// MiniMax M2.7 shape engine for UD-Q4_K_M and mixed-width RP expert packs.
+#include "batch_moe.hpp"
+#include "strata/core/serve_input.hpp"
+#include "dense.hpp"
+#ifdef MM2_EXPERT_OFFSETS
+#include "expert_offsets.hpp"
+#endif
+#include "layer_split.hpp"
+#include "ling32_kernels.hpp"
+#include "ops.hpp"
+#include "residency.hpp"
+#include "routes.hpp"
+#include "sampler.hpp"
+#include "trial_map.hpp"
+#include "strata/artifact/gguf_reader.hpp"
+#include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/native_moe.hpp"
+#include "strata/kernels/native_qsa.hpp"
+#include "strata/kernels/native_rope.hpp"
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <numeric>
+#include <random>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <tuple>
+#include <vector>
+
+namespace mm2 {
+namespace K = strata::kernels;
+using Byte = unsigned char;
+using Clock = std::chrono::steady_clock;
+#ifndef MM2_BUILD_ARCH
+#define MM2_BUILD_ARCH 75
+#endif
+constexpr size_t MiB = 1ull << 20, GiB = 1024 * MiB;
+constexpr int MaxCards = 6;
+constexpr std::array<int, MaxCards + 1> HostCuts{0, 8, 16, 28, 40, 51, 62};
+constexpr size_t ReadSize = 64 * MiB, Readers = 3;
+constexpr int Q6K = 14, Q80 = 8, F32 = 0;
+
+void check(cudaError_t status, const char* what) {
+    if (status != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(status));
+}
+#define GPU(op) check((op), #op)
+void require(bool ok, const std::string& msg) {
+    if (!ok) throw std::runtime_error(msg);
+}
+size_t available() {
+    std::ifstream in("/proc/meminfo");
+    std::string key, rest;
+    while (in >> key) {
+        if (key == "MemAvailable:") {
+            size_t kb = 0;
+            in >> kb;
+            return kb * 1024;
+        }
+        std::getline(in, rest);
+    }
+    throw std::runtime_error("MemAvailable missing");
+}
+std::string block(int i, std::string suffix) { return "blk." + std::to_string(i) + "." + suffix; }
+
+struct Tensor {
+    const strata::TensorInfo* info;
+    size_t shard, bytes;
+    Byte* gpu = nullptr;
+    int layer = -1; // for expert matrices only
+    size_t role_offset = 0;
+    size_t pad = 0;
+    int group = 0;
+};
+
+struct ExpertGroup {
+    K::NativeExpertLayout layout{};
+    int count = 0, resident = 0;
+    Byte* host = nullptr;
+    std::vector<int> initial;
+};
+
+struct Layer {
+    int card = 0;
+    std::vector<ExpertGroup> groups;
+    std::vector<BatchMoe::Range> ranges;
+    half* kv = nullptr;
+#ifdef MM2_EXPERT_OFFSETS
+    half* offsets = nullptr;
+#endif
+    std::map<std::string, Byte*> weights;
+    float* f32(const std::string& name) const { return reinterpret_cast<float*>(weights.at(name)); }
+};
+
+// One process owns all allocations until exit. Never map a file into the decode path.
+struct Counters {
+    size_t misses = 0, uploads = 0, bytes = 0, swaps = 0, exchange = 0;
+    void merge(const Counters& v) {
+        misses += v.misses;
+        uploads += v.uploads;
+        bytes += v.bytes;
+        swaps += v.swaps;
+        exchange += v.exchange;
+    }
+};
+
+struct Card {
+    std::mutex lock;
+    Residency banks[BatchMoe::MaxGroups];
+    BatchMoe moe;
+    Counters stats;
+    std::vector<int> selected;
+    std::vector<float> gates;
+    std::vector<int> pos_table;
+    cudaStream_t stream{};
+    size_t fixed = 0, gpu_bytes = 0, host_bytes = 0;
+    int slots = 0;
+    template <class T> T* allocate(size_t n) {
+        T* p;
+        GPU(cudaMalloc(&p, n * sizeof(T)));
+        return p;
+    }
+    float *x, *norm, *q, *k, *v, *att, *tmp, *logits, *weights, *parts;
+    float* attention_scratch = nullptr;
+    Byte *quant, *scratch, *staging;
+    int *positions, *ids, *indices, *tokens, *groups;
+    unsigned long long* pointers;
+    unsigned long long host_pointers[Top];
+    void init(int id, int count, size_t biggest, int capacity, int stride, bool output, bool mixed,
+              bool kv8, bool fast_experts) {
+        GPU(cudaSetDevice(id));
+        cudaDeviceProp prop{};
+        GPU(cudaGetDeviceProperties(&prop, id));
+        require(prop.major * 10 + prop.minor == MM2_BUILD_ARCH,
+                "wrong GPU for this build, rebuild with MM2_CUDA_ARCH=" +
+                    std::to_string(prop.major * 10 + prop.minor));
+        GPU(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        selected.resize(capacity * Top);
+        gates.resize(capacity * Top);
+        pos_table.resize(capacity * ((Q + KV) / Head));
+        x = allocate<float>(capacity * Hidden);
+        norm = allocate<float>(capacity * Hidden);
+        q = allocate<float>(capacity * Q);
+        k = allocate<float>(capacity * KV);
+        v = allocate<float>(capacity * KV);
+        att = allocate<float>(capacity * Q);
+        if (stride > ShortContext) attention_scratch = allocate<float>(AttentionScratch);
+        tmp = allocate<float>(capacity * Hidden);
+        logits = allocate<float>(std::max(output ? Vocab : 0, capacity * Experts));
+        weights = allocate<float>(capacity * Top);
+        parts = allocate<float>(Top * Hidden);
+        positions = allocate<int>(pos_table.size());
+        ids = allocate<int>(capacity * Top);
+        quant = allocate<Byte>(capacity * Q / 32 * 36);
+        scratch = allocate<Byte>(K::native_expert_scratch_bytes(Top, Ffn));
+        pointers = allocate<unsigned long long>(Top);
+        indices = allocate<int>(Top + 1);
+        tokens = allocate<int>(Top);
+        groups = allocate<int>(1);
+        int idx[Top + 1];
+        std::iota(idx, idx + Top + 1, 0);
+        GPU(cudaMemcpy(indices, idx, sizeof(idx), cudaMemcpyHostToDevice));
+        GPU(cudaMemcpy(groups, idx + Top, sizeof(int), cudaMemcpyHostToDevice));
+        GPU(cudaMemset(tokens, 0, Top * sizeof(int)));
+        staging = allocate<Byte>(Top * biggest);
+        if (capacity > 1 || mixed) moe.init(capacity, staging, biggest, fast_experts);
+        GPU(cudaStreamSynchronize(nullptr));
+        fixed += size_t(count) * kv_words(stride, kv8) * sizeof(half);
+    }
+};
+
+// A study request owns a disjoint section of each layer's KV cache.
+struct StudyRequest {
+    int base = 0, score_start = -1;
+    int capture_length = 0;
+    bool capture_half = false;
+    bool trace_targets = false;
+    bool wants_routes() const { return score_start < 0 || trace_targets; }
+    std::mutex capture_lock;
+    std::ofstream inputs, distributions;
+    std::vector<Byte> chosen;
+    std::vector<float> gates;
+    std::vector<int> targets;
+    std::ofstream metrics;
+    void measure(int row, const std::vector<float>& logits);
+    void capture(int layer, int pos, int rows, const float* device, cudaStream_t stream);
+};
+
+struct Model {
+    int stride = Context;
+    size_t vram_cap = 0;
+    bool balance_layers = false, kv8 = false, fast_attention = false, fast_experts = false, split_decode = false;
+    int count_experts = Experts;
+#ifdef MM2_EXPERT_OFFSETS
+    std::string expert_offsets;
+#endif
+    bool study = false;
+    int study_lanes = 0;
+    int capture_context = 0;
+    bool capture_pipeline = false;
+    std::array<Byte, Layers * Experts> mask{};
+    std::vector<float> original_bias;
+    int n_cards = 0;
+    std::array<int, MaxCards + 1> cuts = HostCuts;
+    Card cards[MaxCards];
+    Layer layers[Layers];
+    Byte *embedding = nullptr, *head = nullptr;
+    float* final_norm = nullptr;
+    int eos = -1;
+    int capacity = 1;
+    std::string tensor_map, cache_order;
+    bool adaptive = false, rp_cache = false;
+    Routes* routes = nullptr;
+    // Only the optional comparison needs token-level routes, in [layer, position, rank] order.
+    std::vector<Byte> trace;
+    bool fast_projections = false;
+    void load(const std::string& path, bool plan);
+    void stage(int d, const int* ids, int pos, int rows, float* bridge, std::vector<float>* scores, bool prompt,
+               StudyRequest* req = nullptr, int first = -1, int last = -1, int window = 0);
+    void forward(const int* ids, int length, int start, int batch, std::vector<float>* scores, bool prompt,
+                 StudyRequest* req = nullptr, const std::function<void(int)>& progress = {});
+    Counters take_stats() {
+        Counters out;
+        for (auto& c : cards) {
+            out.merge(c.stats);
+            c.stats = {};
+        }
+        return out;
+    }
+};
+
+void Model::load(const std::string& path, bool plan) {
+    auto file = strata::GgufModel::open(path);
+    auto& meta = file.meta();
+    // The planner uses only the tensor directory. A trial still needs the
+    // complete source map to read a single weight for inference.
+    bool trial_header = bool(meta.get("rp.trial_template"));
+    if (plan && trial_header) {
+        std::cerr << "Planning from trial dimensions only. No weight data checked.\n";
+    } else {
+        require(trial_header == !tensor_map.empty(), "trial templates require --tensor-map");
+    }
+    auto arch = meta.get("general.architecture");
+    bool mixed = arch && arch->s == "minimax-m2-rp";
+    require(mixed || (arch && arch->s == "minimax-m2"), "expected minimax-m2 or minimax-m2-rp");
+    auto expect = [&](std::string key, double expected) {
+        auto v = meta.get("minimax-m2." + key);
+        require(v && v->is_num() && v->num() == expected, "unsupported parameter " + key);
+    };
+    expect("block_count", Layers);
+    expect("embedding_length", Hidden);
+    auto count_field = meta.get("minimax-m2.expert_count");
+    require(count_field && count_field->is_num() && count_field->num() >= Top && count_field->num() <= Experts &&
+                int(count_field->num()) == count_field->num(), "invalid expert count");
+    count_experts = int(count_field->num());
+    const uint64_t ne = count_experts;
+    std::vector<std::string> suffixes{"_exps.weight"};
+    if (mixed) {
+        for (int j = 1; j <= BatchMoe::MaxGroups - 2; ++j) {
+            auto suffix = "_m" + std::to_string(j) + "_exps.weight";
+            if (!file.find(block(0, "ffn_gate" + suffix))) break;
+            suffixes.push_back(suffix);
+        }
+        suffixes.push_back("_hi_exps.weight");
+    }
+    const int group_count = int(suffixes.size());
+    require(count_experts >= Top*group_count, "too few experts per group");
+    expect("expert_used_count", Top);
+    auto ff = meta.get("minimax-m2.expert_feed_forward_length");
+    require(ff && ff->is_num() && ff->num() >= 256 && ff->num() <= Ffn && int(ff->num()) == ff->num() &&
+                int(ff->num()) % 256 == 0,
+            "invalid expert width");
+    const uint64_t width = uint64_t(ff->num());
+    expect("feed_forward_length", width);
+    expect("expert_gating_func", 2);
+    expect("attention.head_count", Q / Head);
+    expect("attention.head_count_kv", KV / Head);
+    expect("attention.key_length", Head);
+    expect("attention.value_length", Head);
+    expect("rope.dimension_count", 64);
+    expect("rope.freq_base", 5000000);
+    expect("attention.layer_norm_rms_epsilon", 1e-6f);
+    if (auto v = meta.get("tokenizer.ggml.eos_token_id")) eos = int(v->u);
+    std::map<std::string, Tensor> dir;
+    std::map<std::string, int> owner;
+    std::array<LayerBytes, Layers> footprint{};
+    std::array<std::vector<int*>, Layers> layer_owners;
+    int current_layer = -1;
+    auto add = [&](int card, std::string name, int type, std::vector<uint64_t> shape, int layer = -1,
+                   size_t off = 0, size_t pad = 0, int group = 0) {
+        size_t shard = 0;
+        auto t = file.find(name, &shard);
+        require(t && t->type == unsigned(type) && t->shape == shape && file.in_bounds(*t, shard),
+                "missing, incompatible or truncated tensor " + name);
+        auto bytes = strata::tensor_payload_bytes(*t);
+        dir.emplace(name, Tensor{t, shard, bytes, nullptr, layer, off, pad, group});
+        owner[name] = card;
+        if (balance_layers && current_layer >= 0) {
+            layer_owners[current_layer].push_back(&owner.at(name));
+            if (layer < 0) footprint[current_layer].mandatory += bytes + pad;
+        } else if (layer < 0) cards[card].fixed += bytes + pad;
+    };
+    GPU(cudaGetDeviceCount(&n_cards));
+    require(n_cards >= 1 && n_cards <= MaxCards, "select one to six GPUs with CUDA_VISIBLE_DEVICES");
+    // Retain the measured split on the original mixed-card host. Equal-size
+    // cards can use balanced layer counts, including one card with all layers.
+    if (n_cards != MaxCards)
+        for (int i = 0; i <= n_cards; ++i) cuts[i] = i * Layers / n_cards;
+    add(0, "token_embd.weight", Q80, {Hidden, Vocab});
+    add(n_cards - 1, "output_norm.weight", F32, {Hidden});
+    add(n_cards - 1, "output.weight", Q6K, {Hidden, Vocab});
+#ifdef MM2_EXPERT_OFFSETS
+    std::vector<uint16_t> offsets;
+    if (!expert_offsets.empty()) {
+        const auto* recipe = meta.get("rp.recipe.sha256");
+        require(mixed && count_experts == Experts && recipe, "expert offsets require a full RP layout");
+        offsets = load_offsets(expert_offsets, recipe->s);
+        std::cerr << "Expert offsets enabled, " << Layers * OffsetBytes / MiB << " MiB total\n";
+    }
+#endif
+    size_t biggest = 0;
+    for (int d = 0; d < n_cards; d++)
+        for (int i = cuts[d]; i < cuts[d + 1]; i++) {
+            current_layer = i;
+            Layer& l = layers[i];
+            l.card = d;
+#ifdef MM2_EXPERT_OFFSETS
+            if (!offsets.empty()) {
+                if (balance_layers) footprint[i].mandatory += OffsetBytes;
+                else cards[d].fixed += OffsetBytes;
+            }
+#endif
+            auto expert_type = [&](const char* role) {
+                auto t = file.find(block(i, role));
+                require(t && ((t->type >= 10 && t->type <= 14) || (t->type >= 16 && t->type <= 19) || t->type == 29 ||
+                              (t->type >= 21 && t->type <= 23)), "missing or unsupported expert tensor");
+                return int(t->type);
+            };
+            add(d, block(i, "attn_norm.weight"), F32, {Hidden});
+            add(d, block(i, "attn_q.weight"), Q80, {Hidden, Q});
+            add(d, block(i, "attn_k.weight"), Q80, {Hidden, KV});
+            add(d, block(i, "attn_v.weight"), Q80, {Hidden, KV});
+            add(d, block(i, "attn_q_norm.weight"), F32, {Q});
+            add(d, block(i, "attn_k_norm.weight"), F32, {KV});
+            add(d, block(i, "attn_output.weight"), Q80, {Q, Hidden});
+            add(d, block(i, "ffn_norm.weight"), F32, {Hidden});
+            add(d, block(i, "ffn_gate_inp.weight"), F32, {Hidden, ne}, -1, 0, (Experts - ne) * Hidden * sizeof(float));
+            add(d, block(i, "exp_probs_b.bias"), F32, {ne}, -1, 0, (Experts - ne) * sizeof(float));
+            l.groups.resize(group_count);
+            int offset = 0;
+            for (int j = 0; j < group_count; ++j) {
+                auto& group = l.groups[j];
+                auto& layout = group.layout;
+                const auto& suffix = suffixes[j];
+                auto g = "ffn_gate" + suffix, u = "ffn_up" + suffix, w = "ffn_down" + suffix;
+                int gu = expert_type(g.c_str()), down = expert_type(w.c_str());
+                auto gate = file.find(block(i, g));
+                require(gate && gate->shape.size() == 3 && gate->shape[2] >= Top &&
+                            gate->shape[2] <= uint64_t(count_experts - offset), "invalid precision group");
+                const uint64_t n = gate->shape[2], channels = gate->shape[1];
+                group.count = int(n);
+                offset += group.count;
+                require((j ? channels >= width : channels == width) && channels <= Ffn && channels % 256 == 0,
+                        "invalid group width");
+                require(K::native_expert_supported(gu, down, Hidden, channels), "missing expert kernels");
+                layout = K::native_expert_layout(gu, down, Hidden, channels);
+                footprint[i].experts += n * layout.bytes;
+                biggest = std::max(biggest, layout.bytes);
+                add(d, block(i, g), gu, {Hidden, channels, n}, i, 0, 0, j);
+                add(d, block(i, u), gu, {Hidden, channels, n}, i, layout.up_off, 0, j);
+                add(d, block(i, w), down, {channels, Hidden, n}, i, layout.down_off, 0, j);
+                require(dir.at(block(i, g)).bytes == n * layout.up_off &&
+                            dir.at(block(i, w)).bytes == n * (layout.bytes - layout.down_off),
+                        "inconsistent GGUF and CUDA row geometry");
+            }
+            require(offset == count_experts, "router and expert counts differ");
+        }
+    std::vector<Tensor*> ordered;
+    for (size_t i = 0; i < file.size(); i++)
+        for (auto& t : file.shard(i).tensors()) {
+            require(dir.count(t.name), "unexpected tensor " + t.name);
+            ordered.push_back(&dir.at(t.name));
+        }
+    std::sort(ordered.begin(), ordered.end(),
+              [](auto a, auto b) { return std::tie(a->shard, a->info->offset) < std::tie(b->shard, b->info->offset); });
+    std::vector<std::pair<int, int>> priority;
+    if (!cache_order.empty()) {
+        std::ifstream order(cache_order);
+        int k = 0;
+        std::string magic, hash, extra;
+        const auto* recipe = meta.get("rp.recipe.sha256");
+        require(bool(order >> magic >> k >> hash) && magic == "M2ORDER1" && k == count_experts &&
+                    recipe && recipe->s == hash, "cache order does not match this model recipe");
+        std::vector<bool> seen(Layers*count_experts);
+        for (int t = 0; t < Layers*count_experts; ++t) {
+            int i, e;
+            require(bool(order >> i >> e) && i >= 0 && i < Layers && e >= 0 && e < count_experts &&
+                        !seen[i*count_experts + e], "invalid cache priority entry");
+            priority.emplace_back(i, e);
+            seen[i*count_experts + e] = true;
+        }
+        require(!(order >> extra) && order.eof(), "unexpected cache priority entries");
+        std::cerr << "Using calibrated expert placement for " << hash << "\n";
+    }
+    // Allow for the batched workspace already allocated in init.
+    // A dedicated input-only worker allocates all its workspaces at startup.
+    // Leave the larger interactive budget in place for other modes and clients.
+    const size_t Reserve = capture_pipeline ? 192 * MiB : (448 - std::min(capacity, 256) * 96 / 256) * MiB;
+    size_t host = 0;
+    std::vector<size_t> budgets(n_cards);
+    for (int d = 0; d < n_cards; d++) {
+        Card& c = cards[d];
+        c.init(d, balance_layers ? 0 : cuts[d + 1] - cuts[d], biggest, capacity, stride, d + 1 == n_cards,
+               mixed, kv8, fast_experts);
+        if (split_decode && !c.attention_scratch) {
+            // The expert outputs are dead when attention starts. Both use the card stream.
+            auto workspace = c.moe.workspace();
+            c.attention_scratch = workspace.size() >= AttentionScratch
+                                  ? workspace.data() : c.allocate<float>(AttentionScratch);
+        }
+        size_t room, total;
+        GPU(cudaMemGetInfo(&room, &total));
+        // Cap the whole card's planning budget. Count existing allocations
+        // (including other clients and our own workspaces) against it.
+        size_t used = total - room;
+        if (vram_cap && vram_cap < total) {
+            require(vram_cap > used, "VRAM budget exhausted before placing weights");
+            room = vram_cap - used;
+            std::cerr << "GPU " << d << " planning cap " << vram_cap / MiB
+                      << " MiB, already allocated " << used / MiB << " MiB\n";
+        }
+        // Leave additional room for a device with another active workload.
+        if (study) {
+            cudaDeviceProp prop{};
+            GPU(cudaGetDeviceProperties(&prop, d));
+            if (prop.totalGlobalMem > (total - used) + GiB) {
+                require(room > 640 * MiB, "insufficient spare VRAM");
+                room -= 640 * MiB;
+            }
+        }
+        require(room > c.fixed + Reserve, "not enough GPU memory for dense tensors");
+        budgets[d] = room - c.fixed - Reserve;
+    }
+    if (balance_layers) {
+        for (auto& l : footprint) l.mandatory += kv_words(stride, kv8) * sizeof(half);
+        auto split = split_by_bytes(footprint, budgets);
+        std::copy(split.begin(), split.end(), cuts.begin());
+        for (int d = 0; d < n_cards; ++d) {
+            for (int i = cuts[d]; i < cuts[d+1]; ++i) {
+                layers[i].card = d;
+                for (int* which : layer_owners[i]) *which = d;
+                cards[d].fixed += footprint[i].mandatory;
+                budgets[d] -= footprint[i].mandatory;
+            }
+        }
+    }
+    for (int d = 0; d < n_cards; ++d) {
+        Card& c = cards[d];
+        size_t room = budgets[d];
+        auto admit = [&](ExpertGroup& group, int id) {
+            auto bytes = group.layout.bytes;
+            if (room >= bytes) {
+                room -= bytes;
+                ++group.resident;
+                if (!priority.empty()) group.initial.push_back(id);
+                ++c.slots;
+                c.gpu_bytes += bytes;
+            } else {
+                c.host_bytes += bytes;
+            }
+        };
+        if (!priority.empty()) {
+            // One ranking for the session. Each card independently admits the rows it owns.
+            for (auto [i, e] : priority) {
+                auto& l = layers[i];
+                if (l.card != d) continue;
+                for (auto& group : l.groups) {
+                    if (e < group.count) {
+                        admit(group, e);
+                        break;
+                    }
+                    e -= group.count;
+                }
+            }
+        } else {
+            // First admit the more sensitive group. Round-robin within each group.
+            for (int j = group_count - 1; j >= 0; --j)
+                for (int id = 0; id < count_experts; id++)
+                    for (int i = cuts[d]; i < cuts[d + 1]; i++) {
+                        auto& group = layers[i].groups[j];
+                        if (id < group.count) admit(group, id);
+                    }
+        }
+        host += c.host_bytes;
+        std::cerr << "GPU " << d << " layers [" << cuts[d] << "," << cuts[d + 1] << ") slots " << c.slots
+                  << " GPU weights+KV " << double(c.gpu_bytes + c.fixed) / GiB << " GiB, CPU "
+                  << double(c.host_bytes) / GiB << " GiB\n";
+        if (const char* report = std::getenv("STRATA_MM2_CACHE_REPORT"); report && std::string_view(report) == "1")
+            std::cerr << "expert_plan gpu=" << d << " first=" << cuts[d] << " end=" << cuts[d + 1]
+                      << " budget=" << budgets[d] << " bytes=" << c.gpu_bytes << " slots=" << c.slots << "\n";
+    }
+    const auto free_host = available(), minimum = host + Readers * ReadSize + 4 * GiB;
+    std::cerr << "Need " << double(host) / GiB << " GiB for host experts, available " << double(free_host) / GiB
+              << " GiB\n";
+    if (plan) {
+        std::cerr << "Including buffers and headroom, need more than " << double(minimum) / GiB
+                  << " GiB of available RAM. "
+                  << (free_host > minimum ? "Current RAM passes this check." :
+                      "Not enough free RAM. Try a smaller model or shorter context.") << "\n";
+        return;
+    }
+    require(free_host > minimum, "insufficient available RAM including headroom");
+    for (int d = 0; d < n_cards; ++d) {
+        GPU(cudaSetDevice(d));
+        auto& c = cards[d];
+        std::vector<Residency::Plan> plans[BatchMoe::MaxGroups];
+        for (int i = cuts[d]; i < cuts[d + 1]; i++) {
+            int offset = 0;
+            for (int j = 0; j < group_count; ++j) {
+                auto& g = layers[i].groups[j];
+                plans[j].push_back({g.resident, g.layout.bytes, g.count, offset, count_experts, g.initial});
+                offset += g.count;
+            }
+        }
+        for (int j = 0; j < group_count; ++j) c.banks[j].open(cuts[d], plans[j], adaptive, rp_cache);
+        for (auto& [name, t] : dir)
+            if (owner.at(name) == d && t.layer < 0) t.gpu = c.allocate<Byte>(t.bytes + t.pad);
+        // A capture-only long prefill can reuse the same allocation across layer groups.
+        size_t layer_kv = kv_words(stride, kv8);
+        int count = cuts[d + 1] - cuts[d];
+        require(!capture_context || size_t(count) * stride >= size_t(capture_context),
+                "capture context exceeds the KV space on a card");
+        half* shared = capture_context ? c.allocate<half>(layer_kv * count) : nullptr;
+        for (int i = cuts[d]; i < cuts[d + 1]; ++i) {
+            auto& l = layers[i];
+            l.kv = shared ? shared + (i - cuts[d]) * layer_kv : c.allocate<half>(layer_kv);
+#ifdef MM2_EXPERT_OFFSETS
+            if (!offsets.empty()) {
+                l.offsets = c.allocate<half>(OffsetElements);
+                GPU(cudaMemcpyAsync(l.offsets, offsets.data() + i * OffsetElements, OffsetBytes, cudaMemcpyHostToDevice,
+                                    c.stream));
+            }
+#endif
+            for (auto s : {"attn_norm.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
+                           "attn_q_norm.weight", "attn_k_norm.weight", "ffn_norm.weight", "ffn_gate_inp.weight",
+                           "exp_probs_b.bias"})
+                l.weights[s] = dir.at(block(i, s)).gpu;
+        }
+#ifdef MM2_EXPERT_OFFSETS
+        if (!offsets.empty()) GPU(cudaStreamSynchronize(c.stream));
+#endif
+    }
+    embedding = dir.at("token_embd.weight").gpu;
+    head = dir.at("output.weight").gpu;
+    final_norm = reinterpret_cast<float*>(dir.at("output_norm.weight").gpu);
+    Byte* buffers;
+    GPU(cudaMallocHost(&buffers, Readers * ReadSize));
+    for (int i = 0; i < Layers; i++) {
+        auto& l = layers[i];
+        GPU(cudaSetDevice(l.card));
+        auto pin = [&](Residency& residency, Byte*& address, size_t bytes) {
+            require(available() > bytes + 3 * GiB, "low RAM before pinning expert buffer");
+            if (bytes) GPU(cudaMallocHost(&address, bytes));
+            residency.bind_host(i, address);
+        };
+        // Ranges refer to stable layouts and maps. A cache exchange updates
+        // individual entries in the maps without moving the maps themselves.
+        for (int j = 0; j < group_count; ++j) {
+            auto& bank = cards[l.card].banks[j];
+            auto& group = l.groups[j];
+            pin(bank, group.host, (group.count - group.resident) * group.layout.bytes);
+            const auto& map = bank.at(i);
+            l.ranges.push_back({group.layout, map.device, map.host, group.count});
+        }
+    }
+    std::cerr << "Pinned host experts. Available RAM " << double(available()) / GiB << " GiB\n";
+    auto start = Clock::now();
+    size_t copied = 0, next = 0;
+    // Limit in-flight reads. Keep the staging ring small even for very large GGUF shards.
+    struct Read {
+        Tensor* t;
+        size_t p, n, width;
+        Byte* buffer;
+        std::future<bool> done;
+    };
+    std::deque<Read> reads;
+    auto consume = [&] {
+        auto& [t, p, n, width, buffer, done] = reads.front();
+        require(done.get(), "cannot read " + t->info->name);
+        int d = owner.at(t->info->name);
+        GPU(cudaSetDevice(d));
+        auto& c = cards[d];
+        if (t->layer < 0)
+            GPU(cudaMemcpyAsync(t->gpu + p, buffer, n, cudaMemcpyHostToDevice, c.stream));
+        else {
+            auto& bank = c.banks[t->group];
+            for (size_t b = 0; b < n; b += width) {
+                int id = (p + b) / width;
+                auto gpu = bank.loading_device(t->layer, id);
+                if (gpu)
+                    GPU(cudaMemcpyAsync(gpu + t->role_offset, buffer + b, width, cudaMemcpyHostToDevice, c.stream));
+                else
+                    std::memcpy(bank.loading_host(t->layer, id) + t->role_offset, buffer + b, width);
+            }
+        }
+        GPU(cudaStreamSynchronize(c.stream));
+        copied += n;
+        reads.pop_front();
+        if (copied >= next) {
+            std::cerr << "Read " << double(copied) / GiB << " GiB in "
+                      << std::chrono::duration<double>(Clock::now() - start).count() << " s\n";
+            next += 8 * GiB;
+        }
+    };
+    TrialMap trial;
+    if (!tensor_map.empty()) trial.open(tensor_map, ordered.size());
+    size_t turn = 0;
+    for (auto t : ordered) {
+        auto* mapped = trial.tensor(t->info->name, t->bytes);
+        auto* file_part = &file.shard(t->shard);
+        size_t width = t->layer < 0 ? 1 : t->bytes / t->info->shape.back();
+        for (size_t p = 0; p < t->bytes;) {
+            if (reads.size() == Readers) consume();
+            size_t n = std::min(t->bytes - p, ReadSize / width * width);
+            require(n > 0, "tensor chunk exceeds loader buffer");
+            auto* buffer = buffers + (turn++ % Readers) * ReadSize;
+            size_t offset = file_part->data_start() + t->info->offset + p;
+            reads.push_back({t, p, n, width, buffer,
+                             std::async(std::launch::async, [=] {
+                                 return mapped ? mapped->read(p, buffer, n) : file_part->pread_at(offset, buffer, n);
+                             })});
+            p += n;
+        }
+    }
+    while (!reads.empty())
+        consume();
+    GPU(cudaFreeHost(buffers));
+    // Dense router and top-k kernels still use 256 lanes. Padded rows have no
+    // expert storage and can never be selected, including after a mask reset.
+    if (count_experts < Experts) {
+        std::vector<float> disabled(Experts - ne, -std::numeric_limits<float>::infinity());
+        for (auto& l : layers) {
+            GPU(cudaSetDevice(l.card));
+            auto s = cards[l.card].stream;
+            GPU(cudaMemsetAsync(l.f32("ffn_gate_inp.weight") + ne * Hidden, 0, disabled.size() * Hidden * sizeof(float), s));
+            GPU(cudaMemcpyAsync(l.f32("exp_probs_b.bias") + ne, disabled.data(), disabled.size() * sizeof(float),
+                                cudaMemcpyHostToDevice, s));
+            GPU(cudaStreamSynchronize(s));
+        }
+    }
+    std::cerr << "Loaded " << double(copied) / GiB << " GiB in "
+              << std::chrono::duration<double>(Clock::now() - start).count() << " s\n";
+}
+
+void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::vector<float>* scores, bool prompt,
+                  StudyRequest* req, int first, int last, int window) {
+    if (first < 0) {
+        first = cuts[d];
+        last = cuts[d + 1];
+    }
+    GPU(cudaSetDevice(d));
+    Card& c = cards[d];
+    std::lock_guard guard(c.lock);
+    auto s = c.stream;
+    K::RopeScaling rope;
+    rope.freq_base = 5000000;
+    const size_t bytes = rows * Hidden * sizeof(float);
+    // Each position is repeated once per head. Q and K have different head counts.
+    const int key_base = rows * (Q / Head);
+    for (int t = 0; t < rows; t++) {
+        std::fill_n(c.pos_table.data() + t * (Q / Head), Q / Head, pos + t);
+        std::fill_n(c.pos_table.data() + key_base + t * (KV / Head), KV / Head, pos + t);
+    }
+    GPU(cudaMemcpyAsync(c.positions, c.pos_table.data(), rows * ((Q + KV) / Head) * sizeof(int), cudaMemcpyHostToDevice,
+                        s));
+    if (first == 0) {
+        GPU(cudaMemcpyAsync(c.ids, ids, rows * sizeof(int), cudaMemcpyHostToDevice, s));
+        K::iq_embed_rows(Q80, embedding, Hidden / 32 * 34, c.ids, rows, Hidden, c.x, s);
+    } else
+        GPU(cudaMemcpyAsync(c.x, bridge, bytes, cudaMemcpyHostToDevice, s));
+
+    for (int i = first; i < last; i++) {
+        Layer& l = layers[i];
+        auto rms = [&](float* in, const char* name, float* out, int width) {
+            K::native_qsa_rms_norm_weighted(in, l.f32(name), out, width, rows, 1e-6f, s);
+        };
+        rms(c.x, "attn_norm.weight", c.norm, Hidden);
+        K::quantize_q8_1_rows(c.norm, rows, Hidden, c.quant, s);
+        dense_q8(l.weights.at("attn_q.weight"), c.quant, c.q, Hidden, Q, rows, s, fast_projections);
+        dense_q8(l.weights.at("attn_k.weight"), c.quant, c.k, Hidden, KV, rows, s, fast_projections);
+        dense_q8(l.weights.at("attn_v.weight"), c.quant, c.v, Hidden, KV, rows, s, fast_projections);
+        // M2 normalizes the entire projection first, then rotates 64 channels per head.
+        rms(c.q, "attn_q_norm.weight", c.q, Q);
+        rms(c.k, "attn_k_norm.weight", c.k, KV);
+        K::native_rope_apply(c.q, c.q, rows * Q / Head, Head, 64, rope, c.positions, s);
+        K::native_rope_apply(c.k, c.k, rows * KV / Head, Head, 64, rope, c.positions + key_base, s);
+        static const bool grouped_gqa = [] {
+            const char* value = std::getenv("STRATA_MM2_GQA");
+            return value && !std::strcmp(value, "1");
+        }();
+        half* kv = window ? layers[cuts[d]].kv + size_t(i - first) * kv_words(window, kv8) : l.kv;
+        attention(c.q, c.k, c.v, kv, pos, c.att, s, rows, req ? req->base : 0, window ? window : stride, c.attention_scratch,
+                  grouped_gqa ? c.moe.workspace() : std::span<float>{}, kv8, fast_attention, split_decode && !prompt);
+        K::quantize_q8_1_rows(c.att, rows, Q, c.quant, s);
+        dense_q8(l.weights.at("attn_output.weight"), c.quant, c.tmp, Q, Hidden, rows, s, fast_projections);
+        residual(c.x, c.tmp, s, rows);
+        rms(c.x, "ffn_norm.weight", c.norm, Hidden);
+        if (req && req->capture_length && req->score_start < 0)
+            req->capture(i, pos, rows, c.norm, s);
+        dense_gate(c.norm, l.f32("ffn_gate_inp.weight"), c.logits, rows, s);
+        strata::ling32::gpu::alflb_route(c.logits, nullptr, l.f32("exp_probs_b.bias"), Experts, 1, 1, Top, 1.f, true,
+                                         c.ids, c.weights, rows, s);
+        int* selected = c.selected.data();
+        GPU(cudaMemcpyAsync(selected, c.ids, rows * Top * sizeof(int), cudaMemcpyDeviceToHost, s));
+        if (routes || (req && req->wants_routes()))
+            GPU(cudaMemcpyAsync(c.gates.data(), c.weights, rows * Top * sizeof(float), cudaMemcpyDeviceToHost, s));
+        GPU(cudaStreamSynchronize(s));
+        if (count_experts < Experts)
+            for (int k = 0; k < rows * Top; ++k)
+                require(selected[k] >= 0 && selected[k] < count_experts, "router selected padded row");
+        if (!trace.empty()) std::copy_n(selected, rows * Top, trace.data() + (size_t(i) * Context + pos) * Top);
+        if (routes) routes->observe(prompt, i, rows, selected, c.gates.data());
+        if (req) {
+            for (int t = 0; t < rows; t++) {
+                const size_t dst = (size_t(pos + t) * Layers + i) * Top;
+                float total = 0;
+                for (int j = 0; j < Top; j++) {
+                    int id = selected[t * Top + j];
+                    if (id < 0 || id >= Experts || mask[i * Experts + id])
+                        throw std::runtime_error("invalid or masked expert");
+                    if (!req->wants_routes()) continue;
+                    float g = c.gates[t * Top + j];
+                    req->chosen.at(dst + j) = id;
+                    req->gates.at(dst + j) = g;
+                    total += g;
+                }
+                if (req->wants_routes() && !(std::abs(total - 1.f) < 1.e-4f))
+                    throw std::runtime_error("invalid router sum");
+            }
+        }
+        const auto& layout = l.groups[0].layout;
+        if (rows > 1 || l.groups.size() > 1) {
+            auto stats = c.moe.run_groups(l.ranges, c.norm, selected, c.weights, c.tmp, rows, s);
+            c.stats.misses += stats.misses;
+            c.stats.uploads += stats.uploads;
+            c.stats.bytes += stats.bytes;
+        } else {
+            const auto& locations = c.banks[0].at(i);
+            const size_t stride = layout.bytes;
+            for (int j = 0; j < Top; j++) {
+                int id = selected[j];
+                require(id >= 0 && id < Experts, "invalid expert index");
+                const Byte* slot = locations.device[id];
+                if (!slot) {
+                    auto dst = c.staging + j * stride;
+                    GPU(cudaMemcpyAsync(dst, locations.host[id], stride, cudaMemcpyHostToDevice, s));
+                    slot = dst;
+                    ++c.stats.misses;
+                    ++c.stats.uploads;
+                    c.stats.bytes += stride;
+                }
+                c.host_pointers[j] = reinterpret_cast<unsigned long long>(slot);
+            }
+            GPU(cudaMemcpyAsync(c.pointers, c.host_pointers, sizeof c.host_pointers, cudaMemcpyHostToDevice, s));
+            K::quantize_q8_1_rows(c.norm, 1, Hidden, c.quant, s);
+            K::native_expert_grouped(layout, c.pointers, c.indices, c.groups, c.indices, c.tokens, Top, Top, c.quant,
+                                     c.scratch, c.parts, s);
+            K::native_moe_combine(c.parts, c.weights, nullptr, c.tmp, Hidden, Top, s);
+        }
+        for (size_t j = 0; j < l.groups.size(); ++j) {
+            int swaps = c.banks[j].observe(i, selected, rows, s);
+            c.stats.swaps += swaps;
+            c.stats.exchange += swaps * l.groups[j].layout.bytes;
+        }
+#ifdef MM2_EXPERT_OFFSETS
+        if (l.offsets) {
+            offset_residual(c.x, c.tmp, c.ids, c.weights, l.offsets, s, rows);
+            continue;
+        }
+#endif
+        residual(c.x, c.tmp, s, rows);
+    }
+    if (last != Layers)
+        GPU(cudaMemcpyAsync(bridge, c.x, bytes, cudaMemcpyDeviceToHost, s));
+    else if (req && req->score_start >= 0) {
+        std::vector<float> logits(Vocab);
+        for (int t = 0; t < rows; t++) {
+            int row = pos + t - req->score_start;
+            if (row < 0) continue;
+            K::native_qsa_rms_norm_weighted(c.x + t * Hidden, final_norm, c.norm, Hidden, 1, 1e-6f, s);
+            K::native_q6_k_f32(head, c.norm, c.quant, c.logits, Hidden, Vocab, 1, s);
+            GPU(cudaMemcpyAsync(logits.data(), c.logits, Vocab * sizeof(float), cudaMemcpyDeviceToHost, s));
+            GPU(cudaStreamSynchronize(s));
+            req->measure(row, logits);
+        }
+    } else if (scores) {
+        K::native_qsa_rms_norm_weighted(c.x + (rows - 1) * Hidden, final_norm, c.norm, Hidden, 1, 1e-6f, s);
+        K::native_q6_k_f32(head, c.norm, c.quant, c.logits, Hidden, Vocab, 1, s);
+        GPU(cudaMemcpyAsync(scores->data(), c.logits, Vocab * sizeof(float), cudaMemcpyDeviceToHost, s));
+    }
+    GPU(cudaStreamSynchronize(s));
+}
+
+// Each stage owns its card and KV slice. A later chunk can use the stage once
+// the preceding chunk has left it. Only the final row needs vocabulary logits.
+void Model::forward(const int* ids, int length, int start, int batch, std::vector<float>* scores, bool prompt,
+                    StudyRequest* req, const std::function<void(int)>& progress) {
+    std::vector<float> bridge(size_t(length) * Hidden);
+    if (length > stride) {
+        // Only an isolated, complete prefill may discard finished layers' KV. The
+        // FP32 residual bridge carries all tokens between groups, with position
+        // and causal mask unchanged. Never apply this to a reusable chat prefix.
+        require(req && req->capture_length == length && req->base == 0 && start == 0 &&
+                length <= capture_context && !scores && prompt && req->score_start < 0,
+                "oversized prefill outside isolated capture");
+        int window = (length + 127) / 128 * 128;
+        for (int d = 0; d < n_cards; ++d) {
+            int width = (cuts[d + 1] - cuts[d]) * stride / window;
+            require(width > 0, "capture KV window too large");
+            for (int first = cuts[d]; first < cuts[d + 1]; first += width) {
+                int last = std::min(first + width, cuts[d + 1]);
+                for (int off = 0; off < length; off += batch)
+                    stage(d, ids + off, off, std::min(batch, length - off), bridge.data() + size_t(off) * Hidden,
+                          nullptr, true, req, first, last, window);
+            }
+        }
+        return;
+    }
+    auto run = [&](int d, int off) {
+        int n = std::min(batch, length - off);
+        stage(d, ids + off, start + off, n, bridge.data() + size_t(off) * Hidden, off + n == length ? scores : nullptr,
+              prompt, req);
+        // Only the last pipeline stage commits a reusable prefix. A cancellation
+        // here wakes all workers through the same path as an interrupted stage.
+        if (progress && d+1 == n_cards) progress(off+n);
+    };
+    if (n_cards == 1 || batch == 1 || length <= batch) {
+        for (int off = 0; off < length; off += batch)
+            for (int d = 0; d < n_cards; d++)
+                run(d, off);
+        return;
+    }
+    std::mutex mutex;
+    std::condition_variable signal;
+    std::exception_ptr failure;
+    int complete[MaxCards]{};
+    std::vector<std::jthread> workers;
+    for (int d = 0; d < n_cards; d++)
+        workers.emplace_back([&, d] {
+            try {
+                for (int off = 0; off < length; off += batch) {
+                    {
+                        std::unique_lock lock(mutex);
+                        signal.wait(lock, [&] { return failure || !d || complete[d - 1] > off; });
+                        if (failure) return;
+                    }
+                    run(d, off);
+                    {
+                        std::lock_guard lock(mutex);
+                        complete[d] = off + batch;
+                    }
+                    signal.notify_all();
+                }
+            } catch (...) {
+                {
+                    std::lock_guard lock(mutex);
+                    if (!failure) failure = std::current_exception();
+                }
+                signal.notify_all();
+            }
+        });
+    workers.clear();
+    if (failure) std::rethrow_exception(failure);
+}
+
+std::vector<int> parse_ids(const std::string& text, size_t max_length = Context) {
+    require(!text.empty() && text.back() != ',', "invalid input token list");
+    std::vector<int> ids;
+    std::istringstream parts(text);
+    std::string part;
+    while (std::getline(parts, part, ',')) {
+        size_t end = 0;
+        int token = std::stoi(part, &end);
+        require(end == part.size() && token >= 0 && token < Vocab, "invalid input token");
+        ids.push_back(token);
+    }
+    require(!ids.empty() && ids.size() <= max_length, "invalid prompt length");
+    return ids;
+}
+
+void report(const char* phase, int n, double seconds, const Counters& stats) {
+    std::cerr << phase << " tokens=" << n << " seconds=" << seconds << " tok/s=" << (n / seconds)
+              << " RAM_hits=" << stats.misses << "/" << size_t(n) * Top * Layers << " uploads=" << stats.uploads
+              << " expert_H2D_MiB=" << double(stats.bytes) / MiB << " swaps=" << stats.swaps
+              << " swap_MiB_each_direction=" << double(stats.exchange) / MiB << "\n";
+}
+
+void compare_logits(const std::vector<float>& a, const std::vector<float>& b) {
+    double e = 0, n = 0, peak = 0;
+    for (int i = 0; i < Vocab; i++) {
+        double diff = double(b[i]) - a[i];
+        e += diff * diff;
+        n += double(a[i]) * a[i];
+        peak = std::max(peak, std::abs(diff));
+    }
+    require(std::isfinite(e) && n > 0, "invalid comparison");
+    std::cerr << "reference_top1=" << (std::max_element(a.begin(), a.end()) - a.begin())
+              << " batch_top1=" << (std::max_element(b.begin(), b.end()) - b.begin())
+              << " relative_L2=" << std::sqrt(e / n) << " max_abs=" << peak << "\n";
+}
+
+void generate(Model& model, const std::vector<int>& ids, int limit, bool compare, Routes* routes) {
+    int length = ids.size();
+    std::vector<float> scores(Vocab), baseline;
+    auto prefill = [&](int batch, const char* label, std::vector<float>* logits) {
+        const auto t = Clock::now();
+        model.forward(ids.data(), length, 0, batch, logits, true);
+        double seconds = std::chrono::duration<double>(Clock::now() - t).count();
+        std::cerr << "batch=" << batch << " ";
+        report(label, length, seconds, model.take_stats());
+    };
+    std::vector<Byte> reference_ids;
+    auto compare_output = [&] {
+        compare_logits(baseline, scores);
+        size_t common = 0;
+        for (int layer = 0; layer < Layers; layer++)
+            for (int pos = 0; pos < length; ++pos) {
+                size_t base = (layer * Context + pos) * Top;
+                auto start = reference_ids.data() + base;
+                for (int k = 0; k < Top; k++)
+                    common += std::find(start, start + Top, model.trace[base + k]) != start + Top;
+            }
+        std::cerr << "route_overlap=" << common << "/" << size_t(Layers) * length * Top
+                  << " identical_ranked_routes=" << (reference_ids == model.trace) << "\n";
+        if (!model.fast_projections)
+            require(baseline == scores && reference_ids == model.trace, "batched output differs from reference");
+    };
+    if (compare) {
+        model.routes = nullptr;
+        for (auto& c : model.cards) {
+            for (auto& bank : c.banks) bank.set_adaptive(false);
+        }
+        // Exercise the CUDA kernels before timing the first serial request.
+        model.forward(ids.data(), 1, 0, 1, &scores, true);
+        model.take_stats();
+        baseline.resize(Vocab);
+        model.trace.resize(Layers * Context * Top);
+        prefill(1, "reference", &baseline);
+        reference_ids = model.trace;
+        for (int b : {32, 64, 128, 256, 512, 1024})
+            if (b <= model.capacity && (b < model.capacity || model.adaptive)) {
+                prefill(b, "static", &scores);
+                compare_output();
+            }
+        if (model.capacity > 1) {
+            model.fast_projections = !model.fast_projections;
+            prefill(model.capacity, model.fast_projections ? "fast_projections" : "reference_projections", &scores);
+            compare_output();
+            model.fast_projections = !model.fast_projections;
+        }
+        for (auto& c : model.cards) {
+            for (auto& bank : c.banks) bank.set_adaptive(model.adaptive);
+        }
+    }
+    model.routes = routes;
+    if (routes) routes->next_sample();
+    prefill(model.capacity, "prefill", limit || compare ? &scores : nullptr);
+    if (compare) {
+        compare_output();
+        model.trace.clear();
+    }
+    if (!limit) return;
+    int next = length;
+    auto decoding = Clock::now();
+    for (int j = 0; j < limit; j++) {
+        require(std::all_of(scores.begin(), scores.end(), [](float x) { return std::isfinite(x); }),
+                "non-finite logits");
+        int token = std::max_element(scores.begin(), scores.end()) - scores.begin();
+        std::cout << (j ? "," : "") << token << std::flush;
+        if (token == model.eos || j + 1 == limit) break;
+        model.forward(&token, 1, next++, 1, &scores, false);
+    }
+    std::cout << std::endl;
+    if (next > length)
+        report("decode", next - length, std::chrono::duration<double>(Clock::now() - decoding).count(),
+               model.take_stats());
+}
+
+int number(const std::string& text, int low, int high) {
+    size_t end = 0;
+    int n = std::stoi(text, &end);
+    require(end == text.size() && n >= low && n <= high, "invalid value " + text);
+    return n;
+}
+#include "study.inc"
+#include "chat.inc"
+} // namespace mm2
+
+int main(int argc, char** argv) try {
+    using namespace mm2;
+    require(setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 1) == 0, "cannot set PCI order");
+    // This affects only this standalone process. Honor an external override.
+    require(setenv("STRATA_KQ_SPLIT", "1", 0) == 0, "cannot select K-quant kernels");
+    require(argc >= 3, "usage: strata-minimax-m2 --serve --model MODEL | MODEL --plan | --study [--kv-pool N] [--study-lanes N] [--capture-context N] [--capture-pipeline] | --chat [--context N] | N_NEW [--batch 1..1024] "
+                       "[--adaptive] [--rp-cache] [--vram-mib N] [--balance-layers] [--kv8] [--cache-order FILE] [--compare] "
+                       "[--fast-projections] [--fast-attention] [--fast-experts] [--split-decode] [--route-stats NEW.csv] "
+#ifdef MM2_EXPERT_OFFSETS
+                       "[--expert-offsets FILE] "
+#endif
+                       "[--input IDS.txt | id,id,... ...]");
+    bool plan = std::string(argv[2]) == "--plan", compare = false;
+    bool serve = std::string(argv[1]) == "--serve";
+    require(!serve || (argc >= 4 && std::string(argv[2]) == "--model"), "expected --serve --model MODEL");
+    bool chat = serve || std::string(argv[2]) == "--chat";
+    Model model;
+    model.study = std::string(argv[2]) == "--study";
+    int limit = (plan || model.study || chat) ? 0 : number(argv[2], 0, Context);
+    std::string csv, inputs;
+    std::vector<std::vector<int>> prompts;
+    auto parse = [&](const std::string& line) {
+        auto ids = parse_ids(line);
+        require(ids.size() + std::max(limit - 1, 0) <= Context, "context exceeds 4096");
+        return ids;
+    };
+    for (int i = serve ? 4 : 3; i < argc; i++) {
+        std::string arg = argv[i];
+        auto value = [&]() -> std::string {
+            require(i + 1 < argc, "missing value for " + arg);
+            return argv[++i];
+        };
+        if (arg == "--cache-order") {
+            model.cache_order = value();
+        } else if (arg == "--balance-layers") {
+            model.balance_layers = true;
+        } else if (arg == "--kv8") {
+            model.kv8 = true;
+        } else if (arg == "--split-decode") {
+            model.split_decode = true;
+        } else if (arg == "--fast-experts") {
+            model.fast_experts = true;
+        } else if (arg == "--fast-attention") {
+            model.fast_attention = true;
+        } else if (arg == "--vram-mib") {
+            model.vram_cap = MiB * number(value(), 1024, 1048576);
+        } else if (arg == "--context") {
+            require(chat || (plan && !model.study), "--context requires --serve, --chat or --plan");
+            model.stride = number(value(), 256, ChatLimit);
+        } else if (arg == "--tensor-map") {
+            require(model.study, "--tensor-map is only for --study");
+            model.tensor_map = value();
+        } else if (arg == "--study-lanes") {
+            require(model.study && !plan, "--study-lanes is only for --study");
+            model.study_lanes = number(value(), 1, 8);
+        } else if (arg == "--capture-pipeline") {
+            require(plan || model.study, "--capture-pipeline requires --study or --plan");
+            model.capture_pipeline = true;
+        } else if (arg == "--capture-context") {
+            require(plan || model.study, "--capture-context requires --study or --plan");
+            model.capture_context = number(value(), Context, ChatLimit);
+            model.study = true;
+        } else if (arg == "--kv-pool") {
+            require(plan || model.study, "--kv-pool requires --study or --plan");
+            model.stride = number(value(), Context, ChatLimit);
+            model.study = true;
+        } else if (arg == "--batch" || arg == "--prefill-batch")
+            model.capacity = number(value(), 1, MaxBatch);
+        else if (arg == "--fast-projections")
+            model.fast_projections = true;
+        else if (arg == "--adaptive")
+            model.adaptive = true;
+        else if (arg == "--rp-cache")
+            model.rp_cache = model.adaptive = true;
+#ifdef MM2_EXPERT_OFFSETS
+        else if (arg == "--expert-offsets") {
+            require(model.expert_offsets.empty(), "duplicate expert offsets");
+            model.expert_offsets = value();
+            require(!model.expert_offsets.empty(), "missing expert offsets");
+        }
+#endif
+        else if (arg == "--route-stats")
+            csv = value();
+        else if (arg == "--compare")
+            compare = true;
+        else if (arg == "--input")
+            inputs = value();
+        else
+            prompts.push_back(parse(arg));
+    }
+    std::ifstream file;
+    require(!model.rp_cache || !model.cache_order.empty(), "--rp-cache requires --cache-order");
+    if (model.rp_cache) std::cerr << "RP expert placement, checks every 8 tokens, margin 6, prior 2\n";
+    require(!model.capture_pipeline || (model.capture_context && model.capacity <= 256 &&
+            model.stride <= model.capture_context),
+            "--capture-pipeline requires --capture-context covering the pool and a batch up to 256");
+    // Keep all layers' KV live so every chunk can pass to the next card immediately.
+    if (model.capture_pipeline) model.stride = model.capture_context;
+    require(!(model.kv8 || model.fast_attention || model.fast_experts || model.split_decode) || !model.capture_context,
+            "use the reference attention, experts and FP16 KV to capture calibration inputs");
+    if (model.split_decode) std::cerr << "Split decode attention beyond " << (model.kv8 ? 256 : 512) << " positions\n";
+    if (model.fast_experts) std::cerr << "Tensor core experts for supported groups at 128 or more rows\n";
+    if (model.fast_attention) std::cerr << "Tensor core attention for prompt chunks of 16 or more rows\n";
+    if (model.kv8)
+        std::cerr << "INT8 KV cache, " << double(Layers * kv_words(model.stride, true) * sizeof(half)) / GiB
+                  << " GiB across " << Layers << " layers\n";
+    require(!model.capture_context || (!model.study_lanes && model.capture_context % 128 == 0 &&
+            model.capture_context >= model.stride && model.stride > ShortContext),
+            "--capture-context needs a multiple of 128, --kv-pool above 8192 and no --study-lanes");
+    if (plan || model.study || chat)
+        require(inputs.empty() && prompts.empty() && csv.empty() && !compare,
+                "unexpected inputs for --plan, --study or --chat");
+    else if (!inputs.empty()) {
+        require(prompts.empty(), "use either --input or inline prompts");
+        file.open(inputs);
+        require(bool(file), "cannot open input file");
+        require(file.peek() != EOF, "empty input file");
+    } else
+        require(!prompts.empty(), "missing input");
+    std::unique_ptr<Routes> routes;
+    if (!csv.empty()) {
+        require(!std::filesystem::exists(csv), "route stats file already exists");
+        routes = std::make_unique<Routes>();
+    }
+    model.load(argv[serve ? 3 : 1], plan);
+    if (plan) return 0;
+    std::cerr << "GGUF files closed. Starting inference.\n";
+    if (chat) {
+        require(!serve || model.eos == 200020, "M2.7 server expects EOS 200020");
+        chat_loop(model, serve);
+        return 0;
+    }
+    if (model.study) {
+        study_loop(model);
+        return 0;
+    }
+    int samples = 0;
+    auto run = [&](const auto& ids) {
+        std::cerr << "sample=" << ++samples << " adaptive=" << model.adaptive
+                  << " fast_projections=" << model.fast_projections << "\n";
+        generate(model, ids, limit, compare && samples == 1, routes.get());
+    };
+    for (auto& ids : prompts)
+        run(ids);
+    if (file.is_open()) {
+        std::string line;
+        while (std::getline(file, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (!line.empty()) run(parse(line));
+        }
+        require(file.eof() && samples, "failed to read token samples");
+    }
+    if (routes) {
+        std::ostringstream contents;
+        routes->write(contents);
+        auto bytes = contents.str();
+        std::FILE* out = std::fopen(csv.c_str(), "wx");
+        require(out, "cannot create new stats file " + csv);
+        bool ok = std::fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size();
+        require(std::fclose(out) == 0 && ok, "cannot finish writing stats");
+    }
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr << "strata-minimax-m2: " << e.what() << "\n";
+    return 1;
+}

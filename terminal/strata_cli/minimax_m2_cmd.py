@@ -1,0 +1,82 @@
+"""Source build launcher for the MiniMax M2.7 shape engine."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+def add_parser(sp):
+    p = sp.add_parser("minimax-m2", help="plan or serve a local MiniMax M2.7 RP bundle (Linux CUDA)")
+    p.add_argument("--model-path", type=Path, required=True, help="directory containing model.json and the .m2rp file")
+    p.add_argument("--exe", type=Path, help="path to strata-minimax-m2 built with CMake")
+    p.add_argument("--gpu", default="0", help="GPU numbers in PCI order, e.g. 0,1")
+    p.add_argument("--context", type=int, help="total context in tokens (default from bundle)")
+    p.add_argument("--prefill-batch", type=int, default=1024, help="tokens per prompt chunk")
+    p.add_argument("--vram-mib", type=int, help="optional per-card VRAM cap")
+    p.add_argument("--log", type=Path, help="append native engine output and placement counters to this file")
+    p.add_argument("--port", type=int, default=8095)
+    p.add_argument("--thinking", choices=("on", "off"), default="on")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--plan", action="store_true", help="run the GPU and RAM planner without loading the weights")
+    mode.add_argument("--print-config", action="store_true", help="write Strata server JSON to stdout without starting")
+
+
+def config(a):
+    from serve import minimax_m2_kind as m2
+    root = a.model_path.resolve(strict=True)
+    info = json.loads((root / "model.json").read_text(encoding="utf-8"))
+
+    def asset(name):
+        path = (root / name).resolve(strict=True)
+        if path.parent != root or not path.is_file():
+            raise ValueError(f"expected a regular file inside the bundle for {name}")
+        return path
+
+    model = asset(info["model"])
+    order = asset(info["order"])
+    asset("tokenizer.json")
+    asset("chat_template.jinja")
+    if model.suffix != ".m2rp" or model.stat().st_size != info["file_bytes"]:
+        raise ValueError("expected a complete .m2rp file matching model.json")
+    exe = a.exe or Path(__file__).resolve().parents[2] / "engine/build/m27/src/minimax_m2" / m2.EXE
+    gpu = [int(i) for i in a.gpu.split(",")]
+    if not 1 <= len(gpu) <= 6 or min(gpu) < 0 or len(gpu) != len(set(gpu)):
+        raise ValueError("choose 1 to 6 distinct nonnegative GPU indices")
+    ctx = int(info["context"]) if a.context is None else a.context
+    if not 256 <= ctx <= 65536 or not 1 <= a.prefill_batch <= 1024 or not 1 <= a.port <= 65535:
+        raise ValueError("expected context 256..65536, prefill batch 1..1024 and port 1..65535")
+    args = ["--model", str(model), "--cache-order", str(order), "--adaptive", "--rp-cache", "--balance-layers",
+            "--kv8", "--split-decode", "--fast-attention", "--fast-experts", "--fast-projections",
+            "--context", str(ctx), "--prefill-batch", str(a.prefill_batch)]
+    if a.vram_mib is not None:
+        args.extend(["--vram-mib", str(a.vram_mib)])
+    return {**({"log": str(a.log.resolve())} if a.log else {}),
+            "arch": m2.ARCH, "backend": "cuda", "model_name": info["name"], "tokenizer": str(root),
+            "exe": str(exe.resolve()), "args": args, "gpu": gpu,
+            "env": {"STRATA_MM2_PREFILL": "1", "STRATA_MM2_GROUP_ROWS": "8"},
+            "reasoning_effort": "none" if a.thinking == "off" else "high",
+            "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 40}}
+
+
+def run(a):
+    try:
+        cfg = config(a)
+        if a.print_config:
+            print(json.dumps(cfg, indent=2, ensure_ascii=False))
+            return 0
+        if not Path(cfg["exe"]).is_file():
+            raise ValueError(f"build the strata-minimax-m2 target first, or use --exe ({cfg['exe']})")
+        from serve import minimax_m2_kind as m2, server
+        if a.plan:
+            args = m2.engine_args(cfg)
+            args[:2] = [args[1], "--plan"]
+            return subprocess.run([cfg["exe"], *args], env=server.child_env(cfg)).returncode
+        with tempfile.TemporaryDirectory(prefix="strata-m2-") as temp:
+            path = Path(temp) / "config.json"
+            path.write_text(json.dumps(cfg), encoding="utf-8")
+            return server.main(["--engine", "strata", "--config", str(path),
+                                "--host", "127.0.0.1", "--port", str(a.port)])
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"strata minimax-m2: {exc}", file=sys.stderr)
+        return 2

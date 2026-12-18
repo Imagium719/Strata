@@ -1,0 +1,147 @@
+#include "ops.hpp"
+#include <algorithm>
+#include <math_constants.h>
+
+// This standalone target has no speculative verification or dependent launches.
+namespace strata::kernels {
+bool pdl_supported() { return false; }
+bool& pdl_scope() {
+    static thread_local bool enabled = false;
+    return enabled;
+}
+bool pdl_launch_ok(const void*, cudaStream_t) { return false; }
+} // namespace strata::kernels
+
+namespace mm2 {
+namespace {
+constexpr int Threads = 256;
+__global__ void add(float* x, const float* y) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    x[i] += y[i];
+}
+
+__global__ void router_dot(const float* x, const float* matrix, float* logits) {
+    __shared__ float sums[Threads];
+    int j = threadIdx.x;
+    float dot = 0;
+    for (int i = j; i < Hidden; i += Threads)
+        dot += matrix[blockIdx.x * Hidden + i] * x[i];
+    sums[j] = dot;
+    __syncthreads();
+    for (int d = Threads / 2; d; d /= 2) {
+        if (j < d) sums[j] += sums[j + d];
+        __syncthreads();
+    }
+    if (j == 0) logits[blockIdx.x] = sums[0];
+}
+
+__global__ void append_kv(const float* k, const float* v, half* cache, int pos, int stride) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    // Keys are read across adjacent positions, values across adjacent channels.
+    // Pack K as [channel, position] and V as [position, channel].
+    cache[(i % KV) * stride + pos + i / KV] = __float2half(k[i]);
+    cache[stride * KV + pos * KV + i] = __float2half(v[i]);
+}
+
+#include "kv_cache.cuh"
+
+// One block per query head per row. Future KV rows must remain invisible.
+template <bool Packed>
+__global__ void gqa(const float* q, KVView<Packed> cache, int length, float* out, int base) {
+    q += blockIdx.y * Q;
+    out += blockIdx.y * Q;
+    length += blockIdx.y;
+    extern __shared__ float scores[];
+    __shared__ float reduction[Threads];
+    int j = threadIdx.x, h = blockIdx.x;
+    int offset = h / (Q / KV) * Head;
+    float maximum = -CUDART_INF_F;
+    for (int t = j; t < length; t += Threads) {
+        float dot = 0;
+        for (int c = 0; c < Head; ++c)
+            dot += q[h * Head + c] * cache.key(offset + c, base + t);
+        scores[t] = dot * rsqrtf(float(Head));
+        maximum = fmaxf(maximum, scores[t]);
+    }
+    reduction[j] = maximum;
+    __syncthreads();
+    for (int d = Threads / 2; d; d /= 2) {
+        if (j < d) reduction[j] = fmaxf(reduction[j], reduction[j + d]);
+        __syncthreads();
+    }
+    maximum = reduction[0];
+    __syncthreads();
+    float sum = 0;
+    for (int t = j; t < length; t += Threads) {
+        scores[t] = expf(scores[t] - maximum);
+        sum += scores[t];
+    }
+    reduction[j] = sum;
+    __syncthreads();
+    for (int d = Threads / 2; d; d /= 2) {
+        if (j < d) reduction[j] += reduction[j + d];
+        __syncthreads();
+    }
+    if (j < Head) {
+        float value = 0;
+        for (int t = 0; t < length; ++t)
+            value += scores[t] * cache.value(offset + j, base + t);
+        out[h * Head + j] = value / reduction[0];
+    }
+}
+#include "long_attention.cuh"
+#include "prefill_attention.cuh"
+#include "fast_attention.cuh"
+
+template <bool Packed>
+void attend(const float* q, KVView<Packed> cache, int pos, float* y, cudaStream_t s, int rows,
+            int base, float* scratch, std::span<float> prefill, bool tensor, bool split_decode) {
+    if (tensor && rows >= 16) {
+        tensor_prefill<<<dim3(KV / Head, (rows + 15) / 16), 192, 0, s>>>(q, cache, pos, y, base, rows);
+        return;
+    }
+    // The reference short-context path assigns a whole history to each query
+    // head. On decode, reuse the long-context GQA split across nonempty tiles.
+    // Use the existing reduction order if no scratch is available.
+    const int length = pos + rows;
+    const bool split = split_decode && rows == 1 && scratch && length > (Packed ? 256 : 512);
+    if (length <= ShortContext && !split) {
+        // One extra float at the end of each aligned row stores its denominator.
+        const int pitch = (pos + rows + 32) & ~31;
+        const int chunk = int(prefill.size() / (pitch * NumHeads));
+        if (rows >= 32 && chunk >= 8) {
+            for (int b = 0; b < rows; b += chunk) {
+                const dim3 grid(KV / Head, std::min(chunk, rows - b));
+                prefill_scores<<<grid, Threads, 0, s>>>(q + b * Q, cache, pos + b + 1, base, pitch, prefill.data());
+                prefill_values<<<grid, Head, 0, s>>>(prefill.data(), cache, pos + b + 1, y + b * Q, base, pitch);
+            }
+            return;
+        }
+        gqa<<<dim3(Q / Head, rows), Threads, (pos + rows) * sizeof(float), s>>>(q, cache, pos + 1, y, base);
+    } else {
+        // Bound the scratch space independently of the chat window. Every part has at least one tile.
+        int parts = scratch && rows <= AttentionParts ? AttentionParts / rows : 1;
+        if (split) parts = std::min(parts, (length + Head - 1) / Head);
+        attend_tiles<<<dim3(KV / Head, rows, parts), Head, 0, s>>>(q, cache, pos + 1, y, base, scratch);
+        if (parts > 1) merge_tiles<<<rows * NumHeads, Head, 0, s>>>(scratch, parts, y);
+    }
+}
+} // namespace
+void attention(const float* q, const float* k, const float* v, half* cache, int pos, float* y, cudaStream_t s, int rows,
+               int base, int stride, float* scratch, std::span<float> prefill, bool kv8, bool tensor, bool split_decode) {
+    if (kv8) {
+        append_kv8<<<rows * KV / Threads, Threads, 0, s>>>(k, v, cache, base + pos, stride);
+        attend(q, KVView<true>{cache, stride}, pos, y, s, rows, base, scratch, prefill, tensor, split_decode);
+    } else {
+        append_kv<<<rows * KV / Threads, Threads, 0, s>>>(k, v, cache, base + pos, stride);
+        attend(q, KVView<false>{cache, stride}, pos, y, s, rows, base, scratch, prefill, tensor, split_decode);
+    }
+}
+
+void residual(float* x, const float* y, cudaStream_t s, int rows) {
+    add<<<rows * Hidden / Threads, Threads, 0, s>>>(x, y);
+}
+void gate(const float* x, const float* matrix, float* logits, cudaStream_t s) {
+    router_dot<<<Experts, Threads, 0, s>>>(x, matrix, logits);
+}
+} // namespace mm2

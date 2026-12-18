@@ -6991,8 +6991,15 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     const int nrow = (int) L.n_embd;
     const block_q8_1* sh = (const block_q8_1*) sh_raw;
     constexpr bool kDownSplit = kSplit<TD> || (TD == 7);
+#if defined(STRATA_MM2_IQ_PREFILL)
+    // M2's 768/1536-wide down matrices have 24/48 Q8 blocks. The
+    // subwarp sums there give a different addition order from decode.
+    constexpr bool kCanSub8 = kDownSplit && TD != 8 && TD != 16 && TD != 18;
+    constexpr bool kCanSub16 = kSplit<TD> && TD != 40 && TD != 42 && TD != 20 && TD != 16 && TD != 18;
+#else
     constexpr bool kCanSub8 = kDownSplit && (TD != 8);
     constexpr bool kCanSub16 = kSplit<TD> && (TD != 40 && TD != 42 && TD != 20);
+#endif
     const bool use_sub8 = NT == 256 && kCanSub8 && (n_items == 40 || n_items == 20 || n_items == 24 ||
                                      (NV16_SUB8 && TD == 40 && n_items == 16) ||
                                      (R97_SUB8 && TD == 21 && n_items == 16));
@@ -9105,7 +9112,17 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #else
     // CUDA: the AMD layouts launch a block row per possible group, so a call that strides (a verify window's PCIe
     // call, grid_groups 1..cap) keeps the CUDA layout: V100, 0 groups 11.3 vs 6.5 us, 1 group of 2 29.6 vs 21.3
+#if defined(STRATA_MM2_IQ_PREFILL)
+    // Only the MiniMax M2 SM75 target opts into this path. Reuse the
+    // fused prefill kernels on long groups and keep small calls as-is.
+    static const bool mm2_prefill = env_on("STRATA_MM2_PREFILL") && !std::getenv("STRATA_EXP_MODE");
+    const bool mm2_fused = mm2_prefill && g_exp_mode < 0 && g_exp_phase == 0 && !v1 &&
+        L.n_embd == 3072 && cap_entries >= 32 && cap_entries >= 2*cap_groups &&
+        (L.gu_type == 16 || L.gu_type == 18 || L.gu_type == 19 || L.gu_type == 29);
+    const int em0 = (grid_groups > 0 && grid_groups < cap_groups) ? 0 : mm2_fused ? 8 : exp_mode();
+#else
     const int em0 = (grid_groups > 0 && grid_groups < cap_groups) ? 0 : exp_mode();
+#endif
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
     // Opt-in IQ3_S / IQ3_XXS / IQ2_S / IQ4_XS NT=512 GU + sub8_512 Down for routed-only (non-sh9) layers (STRATA_IQ3_SH9=1).
     if (!v1 && !nib_layout(L) && L.had_block == 0 && L.tail_off == 0 && em0 == 8 && g_exp_phase == 0 &&

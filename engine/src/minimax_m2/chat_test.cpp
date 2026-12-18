@@ -1,0 +1,68 @@
+// Run the native server loop against a deterministic forward pass, without
+// allocating the model. Count positions and check the actual wire responses.
+#include "sampler.hpp"
+#include "strata/core/serve_input.hpp"
+#include <chrono>
+#include <functional>
+#include <sstream>
+
+namespace fixture {
+using mm2::Sampler;
+using Clock = std::chrono::steady_clock;
+constexpr int Vocab = Sampler::TokenCount, Top = 8, Layers = 62;
+
+void require(bool ok, const std::string& message) {
+    if (!ok) throw std::invalid_argument(message);
+}
+
+std::vector<int> parse_ids(const std::string& input, size_t) {
+    std::istringstream stream(input);
+    std::vector<int> ids;
+    for (std::string part; std::getline(stream, part, ',');) ids.push_back(std::stoi(part));
+    return ids;
+}
+
+struct Model {
+    int stride = 256, capacity = 32, eos = 200020;
+    struct Stats { size_t misses = 0, bytes = 0, exchange = 0, uploads = 0; };
+    Stats take_stats() { return {}; }
+    std::vector<std::pair<int, int>> chunks;
+
+    void forward(const int*, int count, int start, int, std::vector<float>* scores, bool prompt,
+                 void* = nullptr, const std::function<void(int)>& progress = {}) {
+        std::fill(scores->begin(), scores->end(), 0.f);
+        if (prompt) {
+            chunks.emplace_back(start, count);
+            (*scores)[5] = 3.f;
+            (*scores)[6] = 2.f;
+            progress(count);
+        } else {
+            (*scores)[eos] = 10.f;
+        }
+    }
+};
+
+#include "chat.inc"
+} // namespace fixture
+
+int main() {
+    fixture::Model model;
+    std::istringstream commands(
+        "GEN 2 penalty_repeat=2 1,2,5\n"  // modifies scores, then feeds 6
+        "GEN 1 unsupported=1 1,2,5\n"     // rejected without losing the prefix
+        "GEN 2 1,2,5\n"                   // retry uses the original unpenalized logits
+        "GEN 1 1,2,7\n"                   // same length, different final token
+        "GEN 1 1,2\n"                     // shorter prefix needs a fresh final row
+        "QUIT\n");
+    std::ostringstream responses;
+    auto input = std::cin.rdbuf(commands.rdbuf());
+    auto output = std::cout.rdbuf(responses.rdbuf());
+    fixture::chat_loop(model, true);
+    std::cin.rdbuf(input);
+    std::cout.rdbuf(output);
+    const auto wire = responses.str();
+    if (wire.find("T 6\nT 200020\nDONE 2 3 ") == std::string::npos ||
+        wire.find("ERR unsupported GEN key\nRESUME 3\nT 5\nT 200020\nDONE 2 3 ") == std::string::npos)
+        return 1;
+    if (model.chunks != std::vector<std::pair<int, int>>{{0, 3}, {2, 1}, {1, 1}}) return 2;
+}

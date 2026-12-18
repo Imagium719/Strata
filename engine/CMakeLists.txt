@@ -1148,6 +1148,11 @@ if((STRATA_BUILD_INKLING AND STRATA_BUILD_INKLING2) AND EXISTS "${CMAKE_CURRENT_
   add_subdirectory(src/inkling2)
 endif()
 
+option(STRATA_BUILD_MINIMAX_M2 "Build the MiniMax M2.7 CUDA shape engine" OFF)
+if(STRATA_BUILD_MINIMAX_M2)
+  add_subdirectory(src/minimax_m2)
+endif()
+
 # What this configure registered, so a missing capability is a stated skip (tools/check prints this line too).
 if(STRATA_BUILD_TESTS)
   set(_strata_test_kinds "cpu")

@@ -48,6 +48,8 @@
 #include <thread>
 #include <vector>
 
+#include "strata/core/serve_input.hpp"
+
 namespace strata::ling32 {
 
 // counters of the expert store (Mode B / C) as the serve loop needs them; all zero without a store
@@ -102,48 +104,7 @@ inline void proto(const char* fmt, ...) {
 
 inline double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
-// stdin on its own thread: STOP is seen while a request runs
-class LineInput {
-    struct State {
-        std::atomic<bool> stop{false};
-        std::mutex mutex;
-        std::condition_variable ready;
-        std::deque<std::string> lines;
-        bool eof = false;
-    };
-    std::shared_ptr<State> state_ = std::make_shared<State>();
-
-public:
-    std::atomic<bool>& stop = state_->stop;
-    void start() {
-        std::thread([state = state_] {
-            std::string line;
-            while (std::getline(std::cin, line)) {
-                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-                if (line == "STOP") {
-                    state->stop.store(true);
-                    continue;
-                }
-                const bool quit = line == "QUIT";
-                std::lock_guard<std::mutex> lk(state->mutex);
-                state->lines.push_back(std::move(line));
-                state->ready.notify_one();
-                if (quit) break;
-            }
-            std::lock_guard<std::mutex> lk(state->mutex);
-            state->eof = true;
-            state->ready.notify_all();
-        }).detach();
-    }
-    bool next(std::string& out) {   // false at EOF with nothing left
-        std::unique_lock<std::mutex> lk(state_->mutex);
-        state_->ready.wait(lk, [this] { return !state_->lines.empty() || state_->eof; });
-        if (state_->lines.empty()) return false;
-        out = std::move(state_->lines.front());
-        state_->lines.pop_front();
-        return true;
-    }
-};
+using strata::serve::LineInput;
 
 struct GenReq {
     int max_new = 0;

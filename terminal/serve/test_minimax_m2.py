@@ -1,0 +1,91 @@
+"""Strata's M2.7 adapter, without weights or CUDA."""
+import argparse
+import json
+from pathlib import Path
+import sys
+import tempfile
+import threading
+from types import SimpleNamespace
+import unittest
+
+TERMINAL = Path(__file__).resolve().parents[1]
+if str(TERMINAL) not in sys.path:
+    sys.path.insert(0, str(TERMINAL))
+
+from serve import minimax_m2_kind as m2, server
+from strata_cli import minimax_m2_cmd as launcher
+
+
+class MiniMax(unittest.TestCase):
+    def test_profile(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name in ("m.m2rp", "priority.order", "tokenizer.json", "chat_template.jinja"):
+                (root / name).touch()
+            data = dict(model="m.m2rp", order="priority.order", name="rp", file_bytes=0, context=8192)
+            (root / "model.json").write_text(json.dumps(data), encoding="utf-8")
+            parser = argparse.ArgumentParser()
+            launcher.add_parser(parser.add_subparsers())
+            a = parser.parse_args(["minimax-m2", "--model-path", folder, "--gpu", "4,5"])
+            cfg = launcher.config(a)
+            self.assertEqual(cfg["gpu"], [4, 5])
+            self.assertEqual(Path(cfg["exe"]).name, m2.EXE)
+            self.assertNotEqual(Path(cfg["exe"]).parent, root)
+            args = server.engine_args(cfg)
+            self.assertEqual(args[:2], ["--model", str(root.resolve() / "m.m2rp")])
+            self.assertIn("--prefill-batch", args)
+            self.assertNotIn("--batch", args)
+            self.assertIsNone(server.mtp_retry_args(cfg, cfg["exe"]))
+            a.gpu = "2,2"
+            with self.assertRaises(ValueError):
+                launcher.config(a)
+            a.gpu = "0"
+            (root / "m.m2rp").write_bytes(b"truncated")
+            with self.assertRaises(ValueError):
+                launcher.config(a)
+
+    def test_prompt(self):
+        prefix = "]~b]ai\n<think>\n"
+        svc = SimpleNamespace(hy4=False, minimax_m2=True, template=SimpleNamespace(render=lambda *a, **kw: prefix))
+        for on in (True, False):
+            self.assertEqual(server.Service.render_prompt(svc, [], None, {"enable_thinking": on}),
+                             prefix if on else prefix + "</think>\n\n")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux CUDA launcher")
+    def test_wire(self):
+        with tempfile.TemporaryDirectory() as folder:
+            stub = Path(folder) / m2.EXE
+            stub.write_text("#!/usr/bin/env python3\n" + """import sys
+assert sys.argv[1:4] == ["--serve", "--model", "test.m2rp"]
+print('READY 8192 stop', flush=True)
+for line in sys.stdin:
+    if line.startswith('QUIT'): break
+    if not line.startswith('GEN '): continue
+    if line.strip() != 'GEN 2 temperature=0 top_k=120 penalty_repeat=1.12 seed=0 4,5,6':
+        print('ERR wrong GEN line ' + line, flush=True)
+        continue
+    print('RESUME 2')
+    print('PP 3 3 5 200')
+    print('T 11')
+    print('T 200020')
+    print('DONE 2 3 5 10 stop 0 0 2 370 496 126 0 0 1 0 chunk=1024 experts_streamed=7', flush=True)
+""", encoding="utf-8")
+            stub.chmod(0o700)
+            e = server.StrataEngine(str(stub), ["--model", "test.m2rp", "--prefill-batch", "1024"])
+            try:
+                self.assertTrue(e.minimax_m2_engine)
+                self.assertEqual(e.model_path, "test.m2rp")
+                for bad in ({"tools": [1]}, {"logprobs": True}, {"logit_bias": {"3": 1}}):
+                    with self.assertRaises(ValueError):
+                        m2.refuse(e, bad)
+                sampling = dict(temperature=0, top_k=120, repetition_penalty=1.12, seed=0)
+                out = list(e.generate([4, 5, 6], 2, sampling, threading.Event()))
+                self.assertEqual([v for v in out if v is not None], [11, 200020])
+                self.assertEqual((e.last["reused"], e.last["hits"], e.last["lookups"]), (2, 370, 496))
+                self.assertEqual(e.last["experts_streamed"], 7)
+            finally:
+                e.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

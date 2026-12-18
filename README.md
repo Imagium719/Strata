@@ -5,6 +5,9 @@
   </picture>
 </p>
 
+> This fork adds [MiniMax M2.7 text chat on Linux CUDA](docs/MINIMAX_M2.md)
+> for local mixed-width RP bundles. Build from source to use it.
+
 <h3 align="center">Run powerful AI on your own computer.</h3>
 <p align="center">Chat, code and work with images, locally.</p>
 

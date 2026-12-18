@@ -1,0 +1,50 @@
+# MiniMax M2.7 uses the Strata engine cache, GPU kernels and Ling router.
+if(NOT STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  message(FATAL_ERROR "MiniMax M2 requires Linux and STRATA_ENABLE_CUDA=ON")
+endif()
+if(NOT CMAKE_CUDA_ARCHITECTURES MATCHES "^[0-9]+$" OR CMAKE_CUDA_ARCHITECTURES LESS 75)
+  message(FATAL_ERROR "Choose one numeric CUDA architecture for MiniMax M2, e.g. -DCMAKE_CUDA_ARCHITECTURES=75")
+endif()
+find_package(Threads REQUIRED)
+add_library(strata_minimax_m2 STATIC batch_moe.cpp residency.cpp dense.cu expert_mma.cu ops.cu
+  ../ling32/ling32_layers.cu
+  # M2's calibration and reference runs use precise division, square root
+  # and trigonometry here. The parent kernel target enables fast math.
+  ../kernels/cuda/native_qsa.cu ../kernels/cuda/native_moe.cu ../kernels/cuda/native_rope.cu)
+target_include_directories(strata_minimax_m2 PUBLIC ../ling32 PRIVATE ../../third_party/ggml)
+target_link_libraries(strata_minimax_m2 PUBLIC strata_engine CUDA::cudart Threads::Threads)
+target_compile_options(strata_minimax_m2 PRIVATE
+  $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-Xcompiler=-ffunction-sections,-fdata-sections>
+  $<$<COMPILE_LANGUAGE:CXX>:-ffunction-sections;-fdata-sections>)
+# Keep the SM75 reduction order and fused prefill specialization local to this
+# shape. Resolve these symbols before the default object in libstrata_kernels.
+if(CMAKE_CUDA_ARCHITECTURES STREQUAL "75")
+  target_sources(strata_minimax_m2 PRIVATE ../kernels/cuda/iq_kernels.cu)
+  target_compile_definitions(strata_minimax_m2 PRIVATE STRATA_MM2_IQ_PREFILL=1)
+endif()
+target_link_options(strata_minimax_m2 INTERFACE -Wl,--gc-sections)
+add_executable(strata-minimax-m2 main.cpp)
+target_compile_definitions(strata-minimax-m2 PRIVATE MM2_BUILD_ARCH=${CMAKE_CUDA_ARCHITECTURES})
+target_link_libraries(strata-minimax-m2 PRIVATE strata_minimax_m2)
+install(TARGETS strata-minimax-m2 RUNTIME DESTINATION bin COMPONENT minimax_m2)
+
+# Local calibration driver. The serving binary never accepts layer swap commands.
+add_executable(strata-minimax-m2-probe EXCLUDE_FROM_ALL main.cpp)
+target_compile_definitions(strata-minimax-m2-probe PRIVATE MM2_BUILD_ARCH=${CMAKE_CUDA_ARCHITECTURES} MM2_CALIBRATION)
+target_link_libraries(strata-minimax-m2-probe PRIVATE strata_minimax_m2)
+
+if(STRATA_BUILD_TESTS)
+  set(STRATA_M2_TEST_GGUF "" CACHE FILEPATH "Optional first shard of MiniMax M2.7 UD-Q4_K_M for the dense test")
+  set(tests sampler layer_split serve_input chat attention kv8 fast_attention residency batch_moe expert_mma)
+  if(STRATA_M2_TEST_GGUF)
+    list(APPEND tests dense)
+    set(dense_args "${STRATA_M2_TEST_GGUF}")
+  endif()
+  foreach(test IN LISTS tests)
+    add_executable(mm2_${test}_test ${test}_test.cpp)
+    target_link_libraries(mm2_${test}_test PRIVATE strata_minimax_m2)
+    target_compile_options(mm2_${test}_test PRIVATE -UNDEBUG)
+    add_test(NAME mm2_${test} COMMAND mm2_${test}_test ${${test}_args})
+    set_tests_properties(mm2_${test} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  endforeach()
+endif()
