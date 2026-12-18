@@ -768,8 +768,11 @@ class Tuner:
                 # Prompt splits are judged separately on prompt throughput.
                 # Batched decode has no CPU dispatch or speculative confidence.
                 facts = getattr(eng, "facts", {}) or {}
-                if (spec["key"] != "pcie_frac" or self.o.concurrency > 1 or
+                if (spec["key"] not in ("pcie_frac", "aux_cpus") or self.o.concurrency > 1 or
                         not facts.get("cold_bytes") or not facts.get("workers")):
+                    continue
+                if (spec["key"] == "aux_cpus" and self.ctx.engine_flags is not None and
+                        "--aux-cpus" not in self.ctx.engine_flags):
                     continue
             if self.ctx.backend not in spec["backends"]:
                 continue

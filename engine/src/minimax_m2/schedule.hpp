@@ -119,6 +119,7 @@ struct PromptSchedule {
 // the global stage estimates intact, including partially filled CPU samples.
 struct RequestSchedule {
     double pipe = -1., pcie = -1.;
+    int aux = -1;
     int percent(int usual) const {
         return pcie < 0 ? usual : int(std::lround((1. - pcie) * 100));
     }

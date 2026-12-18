@@ -80,6 +80,12 @@ The Terminal's minimax-m2 command sets the tokenizer and model defaults.
 #ifdef STRATA_NATIVE_EXPERTS
 R"(  --cpu-experts WORKERS|auto
   --pool-workers WORKERS|auto
+  --pool-cores LIST
+  --pool-affinity all|auto|p-cores|measure
+  --pool-tasks N
+  --host-core first|last|sibling
+  --no-host-worker
+  --aux-cpus off|auto|LIST
   --pcie-frac FRACTION|auto
   --cpu-prefill 1..8
   --cpu-expert-kib N

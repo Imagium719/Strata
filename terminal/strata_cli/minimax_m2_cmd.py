@@ -69,6 +69,12 @@ def add_options(p):
     p.add_argument("--adapt-min-gain", type=float, help="minimum usage gain for an expert swap")
     p.add_argument("--cpu-experts", "--pool-workers", type=_workers, metavar="WORKERS|auto",
                    help="use Strata CPU workers for decode misses (off by default)")
+    p.add_argument("--pool-cores", help="pin CPU workers in this order, e.g. 2-14:2")
+    p.add_argument("--pool-affinity", choices=("all", "auto", "p-cores", "measure"))
+    p.add_argument("--pool-tasks", type=int, help="CPU tasks per phase, 0 for automatic")
+    p.add_argument("--host-core", choices=("first", "last", "sibling"))
+    p.add_argument("--no-host-worker", action="store_true", help="keep the host out of the CPU row work")
+    p.add_argument("--aux-cpus", help="spare CPUs for helper threads, off, auto or a list")
     p.add_argument("--pcie-frac", help="share of missed bytes for PCIe, 0..1 or auto per GPU")
     p.add_argument("--cpu-prefill", type=int, metavar="ROWS",
                    help="allow CPU experts with at most 1..8 prompt tokens per chunk")
@@ -178,6 +184,19 @@ def config(a, *, bundle=None, preview=False):
         if a.cpu_experts != "auto" and not 1 <= a.cpu_experts <= 256:
             raise ValueError("--cpu-experts expects 1..256 workers")
         args.extend(["--cpu-experts", str(a.cpu_experts)])
+    if a.pool_tasks is not None and not 0 <= a.pool_tasks <= 4096:
+        raise ValueError("--pool-tasks expects 0..4096")
+    for name in ("pool_cores", "pool_affinity", "pool_tasks", "host_core", "aux_cpus"):
+        value = getattr(a, name)
+        flag = "--" + name.replace("_", "-")
+        if value is not None:
+            if a.cpu_experts is None or not str(value).strip() or str(value).startswith("-"):
+                raise ValueError(f"{flag} needs a value and --cpu-experts")
+            args.extend([flag, str(value)])
+    if a.no_host_worker:
+        if a.cpu_experts is None:
+            raise ValueError("--no-host-worker requires --cpu-experts")
+        args.append("--no-host-worker")
     if a.cpu_expert_kib is not None:
         if a.cpu_experts is None or not 1 <= a.cpu_expert_kib <= 65536:
             raise ValueError("--cpu-expert-kib requires --cpu-experts and a limit of 1..65536 KiB")

@@ -40,6 +40,9 @@ struct ChatRequest {
                 } else if (key == "pcie_frac") {
                     v >> tuning.pcie;
                     require(tuning.pcie >= 0 && tuning.pcie <= 1, "invalid PCIe fraction");
+                } else if (key == "aux_cpus") {
+                    v >> tuning.aux;
+                    require(tuning.aux == 0 || tuning.aux == 1, "invalid auxiliary CPU setting");
                 } else if (key == "ckpt") {
                     require(v.str() == "0", "invalid ckpt");
                     checkpoint = false;
@@ -138,6 +141,7 @@ void chat_loop(Model& model, bool serve) {
         }
         // A batch has only one PCIe schedule. Per-request CPU shares are
         // confined to non-batched calls. The prompt cost is per admission.
+        const mm2::AuxPlacement helpers(admission ? -1 : q.tuning.aux);
         model.tuning = q.tuning;
         if (admission) model.tuning.pcie = -1;
         const int slot = model.active_slot;

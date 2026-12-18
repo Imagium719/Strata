@@ -162,7 +162,13 @@ int main() {
     std::string command = "BGEN 1 5 slot_read=1 1,2,3";
     if (batch.admission(command) != 1 || command != "GEN 5 slot_read=1 1,2,3") return 5;
     fixture::ChatRequest a, b;
-    a.parse("GEN 3 9", true, 256);
+    a.parse("GEN 3 aux_cpus=1 9", true, 256);
+    if (a.tuning.aux != 1 || b.tuning.aux != -1) return 7;
+    try {
+        fixture::ChatRequest bad;
+        bad.parse("GEN 3 aux_cpus=2 9", true, 256);
+        return 8;
+    } catch (const std::invalid_argument&) {}
     b.parse(command, true, 256);
     batch.slots[0].history.ids = {9, 5};
     batch.slots[1].history.ids = {1, 2, 3, 5};

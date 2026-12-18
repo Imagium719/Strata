@@ -1465,6 +1465,7 @@ void Model::chunks(const int* ids, int length, int start, int batch, std::vector
     std::vector<std::jthread> workers;
     for (int d = 0; d < n_cards; d++)
         workers.emplace_back([&, d] {
+            strata::aux_cpus::pin_current_thread();
             try {
                 for (int off = 0; off < length; off += batch) {
                     {
@@ -1649,6 +1650,7 @@ int main(int argc, char** argv) try {
 #endif
     bool chat = check_steps || replay_mode || serve || std::string(argv[2]) == "--chat";
     Model model;
+    CpuPlacement placement;
     model.study = std::string(argv[2]) == "--study";
     int limit = (plan || model.study || chat) ? 0 : number(argv[2], 0, Context);
     std::string csv, inputs;
@@ -1689,7 +1691,13 @@ int main(int argc, char** argv) try {
             const std::string workers = value();
             model.auto_workers = workers == "auto";
             if (!model.auto_workers) model.cpu_workers = number(workers, 1, 256);
-        } else if (arg == "--pcie-frac") {
+        } else if (arg == "--pool-affinity") placement.set_affinity(value());
+        else if (arg == "--pool-cores") placement.cores = value();
+        else if (arg == "--host-core") placement.host = value();
+        else if (arg == "--aux-cpus") placement.aux = value();
+        else if (arg == "--pool-tasks") placement.tasks = number(value(), 0, 4096);
+        else if (arg == "--no-host-worker") placement.host_works = false;
+        else if (arg == "--pcie-frac") {
             const std::string share = value();
             model.auto_cpu = share == "auto";
             if (!model.auto_cpu) {
@@ -1880,9 +1888,13 @@ int main(int argc, char** argv) try {
     require(!model.gpu_sampler || chat || plan, "--gpu-sampler requires chat, serve or plan");
     if (model.gpu_sampler) std::cerr << "Strata GPU sampler (Philox, sampled top-k capped at 64)\n";
     if (model.decode_graph) std::cerr << "CUDA graphs for single-token decode and resident experts\n";
+    require(model.cpu_workers || model.auto_workers || !placement.requested(),
+            "CPU placement settings require --cpu-experts");
+    if (model.cpu_workers || model.auto_workers) placement.configure();
     if (model.auto_workers) {
-        auto cores = strata::kernels::cpu::physical_cores(true);
-        model.cpu_workers = std::clamp(int(cores.size()), 1, 256);
+        // The runtime pool chooses the count using topology, worker lists
+        // and NUMA. Before the load only the presence of workers matters.
+        model.cpu_workers = -1;
         if (!model.cpu_percent && model.pcie_fraction < 0) model.auto_cpu = true;
     }
     require(!model.cpu_percent || (!model.auto_cpu && model.pcie_fraction < 0),
@@ -1941,9 +1953,27 @@ int main(int argc, char** argv) try {
     if (plan) return 0;
     if (model.cpu_workers && std::any_of(model.cards, model.cards+model.n_cards,
             [](const Card& c) { return c.schedule.cpu_percent > 0; })) {
-        model.cpu_experts = std::make_unique<CpuExperts>(model.cpu_workers,
-            model.cpu_limit ? model.cpu_limit : std::numeric_limits<size_t>::max(),
-            model.cpu_percent ? model.cpu_percent : 100);
+        const int requested = model.auto_workers ? 0 : model.cpu_workers;
+        const auto limit = model.cpu_limit ? model.cpu_limit : std::numeric_limits<size_t>::max();
+        if (placement.measure) {
+            std::vector<CpuExperts::Sample> samples;
+            for (const auto& layer : model.layers) {
+                int left = 2;
+                for (const auto& group : layer.groups) {
+                    if (!group.host || group.layout.bytes > limit) continue;
+                    const int n = std::min(left, group.count - group.resident - group.remote - int(group.file.count()));
+                    for (int j = 0; j < n; ++j)
+                        samples.push_back({group.layout, group.host + j * group.layout.bytes});
+                    left -= n;
+                    if (!left) break;
+                }
+            }
+            CpuExperts::choose_affinity(placement, requested, samples);
+        }
+        model.cpu_experts = std::make_unique<CpuExperts>(requested, limit,
+            model.cpu_percent ? model.cpu_percent : 100, placement);
+        model.cpu_workers = model.cpu_experts->workers();
+        model.cpu_experts->place_helpers();
         for (const auto& layer : model.layers)
             for (const auto& group : layer.groups) model.cpu_experts->prepare(group.layout);
         if (model.cpu_prefill)

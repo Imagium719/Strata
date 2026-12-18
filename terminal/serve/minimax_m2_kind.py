@@ -91,6 +91,9 @@ def sampling_keys(sampling):
             v = tune.get(name)
             if type(v) in (int, float) and 0 <= v <= limit:
                 keys.append(f"{wire}={float(v)!r}")
+        aux = tune.get("aux_cpus")
+        if type(aux) in (bool, int) and aux in (0, 1):
+            keys.append(f"aux_cpus={int(aux)}")
     if sampling.get("strata_checkpoint") is False:
         keys.append("ckpt=0")
     from serve import logit_bias

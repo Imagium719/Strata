@@ -1,9 +1,32 @@
 #include "schedule.hpp"
+#include "cpu_experts.hpp"
 #include <cassert>
 
 using namespace mm2;
 
 int main() {
+    for (auto key : {"STRATA_POOL_CORES", "STRATA_AUX_CPUS", "STRATA_HOST_CORE"}) unsetenv(key);
+    CpuPlacement pool;
+    pool.cores = "2-10:2,1";
+    pool.host = "sibling";
+    pool.set_affinity("p-cores");
+    pool.configure();
+    namespace cpu = strata::kernels::cpu;
+    assert(pool.affinity == cpu::PoolAffinity::PCores);
+    assert(cpu::host_core_setting() == cpu::HostCore::Sibling);
+    assert(cpu::pool_cores_setting() == std::vector<int>({2,4,6,8,10,1}));
+    pool.set_affinity("measure");
+    assert(pool.measure);
+    for (auto flag : {&CpuPlacement::aux, &CpuPlacement::host, &CpuPlacement::cores}) {
+        CpuPlacement bad;
+        bad.*flag = "bad";
+        try {
+            bad.configure();
+            return 1;
+        } catch (const std::invalid_argument&) {}
+    }
+    CpuPlacement{}.configure();
+    assert(cpu::pool_cores_setting().empty());
     for (auto key : {"STRATA_PCIE_FAST_LINK", "STRATA_PCIE_SHARE_MAX", "STRATA_PCIE_K_RULE", "STRATA_PCIE_AUTO_SPLIT"})
         unsetenv(key);
     for (int percent = 0; percent <= 100; ++percent) {

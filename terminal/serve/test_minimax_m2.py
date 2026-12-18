@@ -220,6 +220,8 @@ class MiniMax(unittest.TestCase):
                                            "strata_checkpoint": False}), " seed=0 pcie_frac=0.4 pipe=192.0 ckpt=0")
         self.assertEqual(m2.sampling_keys({"seed": 0, "strata_tune": {"pcie_frac": True, "prefill_pipe": -1}}),
                          " seed=0")
+        for value, suffix in ((True, " aux_cpus=1"), (0, " aux_cpus=0"), (2, ""), ("1", "")):
+            self.assertEqual(m2.sampling_keys({"seed": 0, "strata_tune": {"aux_cpus": value}}), " seed=0" + suffix)
         m2.refuse(SimpleNamespace(minimax_m2_engine=True, info={"logit_bias": 1}), params)
 
     def test_prompt(self):

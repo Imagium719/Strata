@@ -51,6 +51,10 @@ class MiniMaxTuning(unittest.TestCase):
 
         e = SimpleNamespace(facts={"cold_bytes": 1024, "workers": 8}, decode_once=decode)
         self.assertTrue(tuner._per_request_stage(e))
+        self.assertEqual(keys, {"pcie_frac", "aux_cpus"})
+        ctx.engine_flags = ["--pcie-frac"]
+        keys.clear()
+        self.assertTrue(tuner._per_request_stage(e))
         self.assertEqual(keys, {"pcie_frac"})
         e.facts["workers"] = 0
         self.assertFalse(tuner._per_request_stage(e))

@@ -43,6 +43,18 @@ class MiniMaxLaunch(unittest.TestCase):
         self.assertEqual(json.loads(out)["ok"], ok)
         return json.loads(out)
 
+    def test_cpu_placement(self):
+        args = ["--family", "minimax-m2", "--model-path", str(self.root), "--plan"]
+        config = self.cli(*args, "--set", "pool-workers=auto", "--set", "pool-cores=2-14:2",
+                          "--set", "pool-tasks=36", "--set", "aux-cpus=auto", "--set", "host-core=last",
+                          "--set", "pool-affinity=all", "--set", "no-host-worker=on")["plan"]["minimax_m2"]
+        for flag, value in (("--cpu-experts", "auto"), ("--pool-cores", "2-14:2"), ("--pool-tasks", "36"),
+                            ("--aux-cpus", "auto"), ("--host-core", "last"), ("--pool-affinity", "all")):
+            self.assertEqual(config["args"][config["args"].index(flag) + 1], value)
+        self.assertIn("--no-host-worker", config["args"])
+        self.cli(*args, "--set", "host-core=last", ok=False)
+        self.cli(*args, "--set", "pool-workers=4", "--set", "pool-tasks=4097", ok=False)
+
     def test_plan(self):
         with mock.patch.dict(os.environ, {"M2_PRIVATE_KEY": "test-launch-private-key"}):
             result = self.cli("--family", "minimax-m2", "--model-path", str(self.root), "--plan", "--kv", "k8v4",

@@ -290,7 +290,25 @@ void mixed(int gu, int down, int width, bool mma = false, int cap = Rows) {
         if (rows == 1 && gu == 16 && down == 16 && width == 256 && !mma) {
             for (auto [limit, pct] : {std::pair{low.bytes, 100}, std::pair{high.bytes, 100},
                                       std::pair{high.bytes, 45}}) {
-                CpuExperts cpu(3, limit, pct);
+                CpuPlacement policy;
+                if (pct == 45) {
+                    policy.set_affinity("auto");
+                    policy.tasks = 19;
+                    policy.host_works = false;
+                    policy.aux = "off";
+                    policy.host = "last";
+                    policy.configure();
+                }
+                CpuExperts cpu(3, limit, pct, policy);
+                if (pct == 45) {
+                    cpu.place_helpers();
+                    if (cpu.workers() != 3 || strata::aux_cpus::enabled()) std::exit(15);
+                    {
+                        AuxPlacement active(1);
+                        if (strata::aux_cpus::enabled() != !strata::aux_cpus::plan().empty()) std::exit(16);
+                    }
+                    if (strata::aux_cpus::enabled()) std::exit(17);
+                }
                 cpu.prepare(low);
                 cpu.prepare(high);
                 for (int cold : {0, 2, 5}) {
