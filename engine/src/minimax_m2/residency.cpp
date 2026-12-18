@@ -16,6 +16,7 @@ Residency::~Residency() {
     int old = -1;
     cudaGetDevice(&old);
     if (old != gpu_) cudaSetDevice(gpu_);
+    released_.clear();
     cache_.close();
     for (auto& [bytes, scratch] : scratch_)
         if (scratch.allocation) cudaFreeHost(scratch.allocation);
@@ -101,6 +102,82 @@ void Residency::bind_host(int layer, unsigned char* base, std::span<unsigned cha
     l.bound = true;
 }
 
+bool Residency::full(int layer) const {
+    const auto& l = layers_.at(layer-first_);
+    return l.plan.resident == l.plan.count && l.parked.none();
+}
+
+size_t Residency::parked_bytes() const {
+    size_t total = 0;
+    for (const auto& part : released_) total += cache_.bytes_of(part.end)-cache_.bytes_of(part.begin);
+    return total;
+}
+
+size_t Residency::shrink_cost() const {
+    if (!segmented() || !mapped()) return 0;
+    const auto keep = ((mapped()-1)/cache_.segment_bytes())*cache_.segment_bytes();
+    // A slot crossing a segment boundary moves in full.
+    return cache_.bytes_of(slots()) - cache_.bytes_of(cache_.slots_within(keep));
+}
+
+size_t Residency::grow_cost() const {
+    if (released_.empty()) return 0;
+    return released_.back().mapped - mapped();
+}
+
+void Residency::update_segment(const Segment& part, bool restore) {
+    for (size_t j = 0; j < layers_.size(); ++j) {
+        auto& l = layers_[j];
+        for (int id = 0; id < l.plan.count; ++id) {
+            const int slot = cache_.slot_of(first_+j, id);
+            if (slot < part.begin || slot >= part.end) continue;
+            l.parked.set(id, !restore);
+            const size_t offset = cache_.bytes_of(slot) - cache_.bytes_of(part.begin);
+            l.map.device[id] = restore ? cache_.device_slot(slot) : nullptr;
+            l.map.host[id] = restore ? nullptr : part.copy.get()+offset;
+        }
+    }
+}
+
+void Residency::release_segment() {
+    if (!segmented() || !mapped()) throw std::logic_error("no mapped VRAM segment");
+    const size_t keep = ((mapped()-1)/cache_.segment_bytes())*cache_.segment_bytes();
+    const size_t bytes = shrink_cost();
+    Segment part{mapped(), keep, int(cache_.slots_within(keep)), slots(), {}};
+    if (bytes) {
+        unsigned char* data = nullptr;
+        checked(cudaMallocHost(&data, bytes));
+        part.copy.reset(data);
+        checked(cudaMemcpy(data, cache_.device_slot(part.begin), bytes, cudaMemcpyDeviceToHost));
+    }
+    // No allocation or CUDA operation is needed to fix up the maps after
+    // unmapping. Even if handle release fails, an unmapped slot is a miss.
+    released_.push_back(std::move(part));
+    std::string err;
+    bool ok = cache_.shrink(keep, err);
+    if (mapped() == keep) update_segment(released_.back(), false);
+    else released_.pop_back();
+    if (!ok) throw std::runtime_error(err);
+}
+
+void Residency::restore_segment() {
+    if (released_.empty()) throw std::logic_error("no parked VRAM segment");
+    const auto& part = released_.back();
+    std::string err;
+    if (!cache_.grow(part.mapped, err) || mapped() != part.mapped)
+        throw std::runtime_error("cannot reclaim VRAM: " + err);
+    const size_t bytes = cache_.bytes_of(part.end) - cache_.bytes_of(part.begin);
+    if (bytes) {
+        auto status = cudaMemcpy(cache_.device_slot(part.begin), part.copy.get(), bytes, cudaMemcpyHostToDevice);
+        if (status != cudaSuccess) {
+            cache_.shrink(part.keep, err);
+            checked(status);
+        }
+    }
+    update_segment(part, true);
+    released_.pop_back();
+}
+
 int Residency::observe(int layer, const int* ids, int count, cudaStream_t stream,
                        Helpers* helpers, int* peer_swaps) {
     if (!adaptive_ || count == 0) return 0;
@@ -130,7 +207,7 @@ int Residency::observe(int layer, const int* ids, int count, cudaStream_t stream
             if (cold < 0 || score(id) < score(cold)) cold = id;
         } else if (!l.map.host[id]) {
             if (can_swap_peer && (peer < 0 || score(id) < score(peer))) peer = id;
-        } else if (!l.staged[id] && (hot < 0 || score(id) > score(hot))) {
+        } else if (!l.staged[id] && !l.parked[id] && (hot < 0 || score(id) > score(hot))) {
             hot = id;
         }
     }

@@ -242,6 +242,9 @@ struct Model {
     int outputs() const { return std::max(parallel, suffix ? lookup_t : 1); }
     size_t vram_cap = 0, host_cap = size_t(-1);
     int file_prefetch = 0;
+    bool elastic = false;
+    int segment_mib = 512, reserve_mib = 0;
+    std::string vram(const std::string& line);
     HelperConfig helper_config;
     std::unique_ptr<Helpers> helpers;
     int cpu_workers = 0, cpu_percent = 0, cpu_prefill = 0;
@@ -396,6 +399,7 @@ void Model::load(const std::string& path, bool plan) {
     int visible = 0;
     GPU(cudaGetDeviceCount(&visible));
     n_cards = helper_config.configure(visible);
+    require(!elastic || n_cards == visible, "--vram-elastic needs layer splitting without helper cards");
     require(n_cards == visible || place_cold, "helpers need a MiniMax GGUF or an RP pack with --cache-order");
     // Retain the measured split on the original mixed-card host. Equal-size
     // cards can use balanced layer counts, including one card with all layers.
@@ -524,7 +528,8 @@ void Model::load(const std::string& path, bool plan) {
     // Allow for the batched workspace already allocated in init.
     // A dedicated input-only worker allocates all its workspaces at startup.
     // Leave the larger interactive budget in place for other modes and clients.
-    const size_t Reserve = capture_pipeline ? 192 * MiB : (448 - std::min(capacity, 256) * 96 / 256) * MiB;
+    const size_t Reserve = capture_pipeline ? 192 * MiB :
+            (448 + reserve_mib - std::min(capacity, 256) * 96 / 256) * MiB;
     size_t host = 0, host_kv = 0;
     if (n_cards < visible)
         helpers = std::make_unique<Helpers>(helper_config, n_cards, visible, capacity, biggest,
@@ -729,7 +734,12 @@ void Model::load(const std::string& path, bool plan) {
                 offset += g.count;
             }
         }
-        for (int j = 0; j < group_count; ++j) c.banks[j].open(cuts[d], plans[j], adaptive, rp_cache);
+        for (int j = 0; j < group_count; ++j) {
+            auto& bank = c.banks[j];
+            if (elastic) bank.segment(segment_mib*MiB);
+            bank.open(cuts[d], plans[j], adaptive, rp_cache);
+            require(!elastic || !bank.slots() || bank.segmented(), "--vram-elastic needs CUDA virtual memory support");
+        }
         for (auto& [name, t] : dir)
             if (owner.at(name) == d && t.layer < 0) t.gpu = c.allocate<Byte>(t.bytes + t.pad);
         // A capture-only long prefill can reuse the same allocation across layer groups.
@@ -1038,7 +1048,8 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
         };
         // A fully resident layer never swaps slots. Its decode graph can
         // consume the router output on device without the host scheduling misses.
-        if (graph && resident_graph && l.fully_resident && count_experts == Experts && trace.empty()) {
+        if (graph && resident_graph && l.fully_resident && count_experts == Experts && trace.empty() &&
+            (!elastic || std::all_of(c.banks, c.banks + l.groups.size(), [i](auto& bank) { return bank.full(i); }))) {
             c.graph.run_resident(i, tiled, l.ranges, s, project, [&] { residual(c.x, c.tmp, s, 1); });
             if (!group) plane.commit(mode, stride, base + pos, rows);
             continue;
@@ -1383,6 +1394,7 @@ int number(const std::string& text, int low, int high) {
     return n;
 }
 #include "study.inc"
+#include "vram.inc"
 #include "chat.inc"
 #ifdef MM2_CALIBRATION
 #include "slot_check.inc"
@@ -1463,6 +1475,12 @@ int main(int argc, char** argv) try {
             model.cpu_percent = number(value(), 1, 100);
         } else if (arg == "--cpu-expert-kib") {
             model.cpu_limit = size_t(number(value(), 1, 65536))*1024;
+        } else if (arg == "--vram-elastic") {
+            model.elastic = true;
+        } else if (arg == "--vram-segment-mib") {
+            model.segment_mib = number(value(), 64, 1048576);
+        } else if (arg == "--vram-reserve-mib") {
+            model.reserve_mib = number(value(), 0, 1048576);
         } else if (arg == "--expert-profile") {
             model.profile.input = value();
         } else if (arg == "--expert-profile-save") {
@@ -1608,6 +1626,7 @@ int main(int argc, char** argv) try {
 #ifndef STRATA_NATIVE_EXPERTS
     require(!model.cpu_workers, "CPU experts require STRATA_NATIVE_EXPERTS=ON");
 #endif
+    require(!model.elastic || serve || plan, "--vram-elastic requires serve or plan");
     require(!model.profile.enabled() || chat || plan, "expert profiles need chat, serve or plan");
     require(!model.rp_cache || !model.cache_order.empty(), "--rp-cache requires --cache-order");
     if (model.rp_cache) std::cerr << "RP expert placement, checks every 8 tokens, margin 6, prior 2\n";

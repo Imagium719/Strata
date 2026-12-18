@@ -81,6 +81,7 @@ void chat_loop(Model& model, bool serve) {
                   << " vocab=" << Sampler::TokenCount << " chunk=" << model.capacity
                   << " session_reuse=1 logit_bias=1 images=0 spec=" << (model.suffix ? "lookup" : "off")
                   << " batch_slots=" << (model.parallel > 1 ? model.parallel : 0)
+                  << " vram_elastic=" << int(model.elastic)
                   << " slot_read=" << (model.parallel > 1)
                   << "\nREADY " << model.stride << " stop" << std::endl;
     } else std::cout << "READY" << std::endl;
@@ -91,6 +92,15 @@ void chat_loop(Model& model, bool serve) {
         if (serve) {
             if (!batch.next(model, in, line)) break;
         } else if (!std::getline(std::cin, line) || line == "quit") break;
+        if (serve && (line == "VRAM" || line.starts_with("VRAM "))) {
+            try {
+                require(!batch.running, "cannot resize VRAM during batch decode");
+                std::cout << model.vram(line) << std::endl;
+            } catch (const std::exception& ex) {
+                std::cout << "ERR " << ex.what() << std::endl;
+            }
+            continue;
+        }
         if (serve && (line.starts_with("SAVE ") || line.starts_with("RESTORE "))) {
             if (batch.running) std::cout << "SERR busy 0 decode active" << std::endl;
             else if (model.sessions) model.sessions->command(line, batch.slots[0].history, std::cout);

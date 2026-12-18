@@ -77,6 +77,14 @@ class MiniMax(unittest.TestCase):
                 launcher.config(a)
             a.gpu = "0"
             cfg = launcher.config(a)
+            extra = ["--vram-elastic", "--vram-segment-mib", "128"]
+            self.assertEqual(server.engine_args(dict(cfg, vram_elastic=True, vram_segment_mib=128))[-3:], extra)
+            a.vram_segment_mib = 128
+            with self.assertRaises(ValueError):
+                launcher.config(a)
+            a.vram_elastic = True
+            a.vram_reserve_mib = 96
+            self.assertEqual(server.engine_args(launcher.config(a))[-5:], extra + ["--vram-reserve-mib", "96"])
             learned = root / "learned.bin"
             keys = ["--expert-profile-save", str(learned.resolve()), "--expert-profile-save-every", "0.0"]
             a.expert_profile_save_every = 0.0

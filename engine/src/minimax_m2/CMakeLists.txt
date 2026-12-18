@@ -35,7 +35,7 @@ target_link_libraries(strata-minimax-m2-probe PRIVATE strata_minimax_m2)
 
 if(STRATA_BUILD_TESTS)
   set(STRATA_M2_TEST_GGUF "" CACHE FILEPATH "Optional first shard of MiniMax M2.7 UD-Q4_K_M for the dense test")
-  set(tests schedule profile helpers file_tier sessions sampler layer_split serve_input chat attention kv8 kv4 kv_storage fast_attention residency batch_moe decode_graph expert_mma)
+  set(tests schedule profile elastic helpers file_tier sessions sampler layer_split serve_input chat attention kv8 kv4 kv_storage fast_attention residency batch_moe decode_graph expert_mma)
   if(STRATA_M2_TEST_GGUF)
     list(APPEND tests dense)
     set(dense_args "${STRATA_M2_TEST_GGUF}")

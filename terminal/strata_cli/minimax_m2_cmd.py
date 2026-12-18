@@ -38,6 +38,9 @@ def add_options(p):
     p.add_argument("--remote-expert-opt", action="store_true", help="reduce helper results before copying decode rows")
     p.add_argument("--host-expert-mib", type=int, help="pinned expert budget, read colder weights from the model files")
     p.add_argument("--file-prefetch", type=int, metavar="K", help="use next-layer router lookahead for K experts")
+    p.add_argument("--vram-elastic", action="store_true", help="release or restore expert VRAM between requests with /v1/vram")
+    p.add_argument("--vram-segment-mib", type=int, help="elastic VRAM segment size (default 512 MiB)")
+    p.add_argument("--vram-reserve-mib", type=int, help="extra free VRAM to keep per GPU at startup")
     p.add_argument("--vram-mib", type=int, help="optional per-card VRAM cap")
     p.add_argument("--decode-graph", action="store_true",
                    help="use CUDA graphs to run resident experts while the CPU handles misses")
@@ -210,6 +213,18 @@ def config(a, *, bundle=None, preview=False):
         if a.host_expert_mib is None or not 0 <= a.file_prefetch <= 256:
             raise ValueError("--file-prefetch needs --host-expert-mib and 0..256 experts")
         args.extend(["--file-prefetch", str(a.file_prefetch)])
+    if a.vram_elastic:
+        if helpers or a.peer_device is not None:
+            raise ValueError("--vram-elastic needs one card or a layer split without helper cards")
+        args.append("--vram-elastic")
+    if a.vram_segment_mib is not None:
+        if not a.vram_elastic or not 64 <= a.vram_segment_mib <= 1048576:
+            raise ValueError("--vram-segment-mib needs --vram-elastic and at least 64 MiB")
+        args.extend(["--vram-segment-mib", str(a.vram_segment_mib)])
+    if a.vram_reserve_mib is not None:
+        if not 0 <= a.vram_reserve_mib <= 1048576:
+            raise ValueError("--vram-reserve-mib expects 0..1048576 MiB")
+        args.extend(["--vram-reserve-mib", str(a.vram_reserve_mib)])
     if a.vram_mib is not None:
         if not 1 <= a.vram_mib <= 1048576:
             raise ValueError("--vram-mib expects 1..1048576 MiB")

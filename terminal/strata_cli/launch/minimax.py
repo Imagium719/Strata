@@ -111,7 +111,7 @@ def config(s, pack, *, preview=False):
             continue
         if flag in reserved or not flag.startswith("--") or "=" in flag:
             raise ValueError(f"Cannot set {flag} as a MiniMax engine option")
-        if flag in ("--decode-graph", "--fixed-expert-cache", "--remote-expert-opt"):
+        if flag in ("--decode-graph", "--fixed-expert-cache", "--remote-expert-opt", "--vram-elastic"):
             if value.lower() in ("off", "0", "false", "no"):
                 continue
             if value.lower() not in ("on", "1", "true", "yes", ""):

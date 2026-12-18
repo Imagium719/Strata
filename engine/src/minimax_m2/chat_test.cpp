@@ -29,6 +29,11 @@ std::vector<int> parse_ids(const std::string& input, size_t) {
 }
 
 struct Model {
+    bool elastic = true;
+    std::string vram(const std::string& cmd) {
+        if (cmd != "VRAM 1024 0") throw std::invalid_argument("invalid reserve");
+        return "VRAM reserve_mib=1024";
+    }
     int checkpoints = 0;
     bool closed = false;
     void save_profile(bool closing) { ++checkpoints; closed = closing; }
@@ -74,6 +79,7 @@ struct Model {
 int main() {
     fixture::Model model;
     std::istringstream commands(
+        "VRAM 1024 0\nVRAM -3\n"
         "GEN 2 penalty_repeat=2 1,2,5\n"  // modifies scores, then feeds 6
         "GEN 1 unsupported=1 1,2,5\n"     // rejected without losing the prefix
         "GEN 2 1,2,5\n"                   // retry uses the original unpenalized logits
@@ -90,6 +96,8 @@ int main() {
     std::cin.rdbuf(input);
     std::cout.rdbuf(output);
     const auto wire = responses.str();
+    if (wire.find("vram_elastic=1") == std::string::npos ||
+        wire.find("VRAM reserve_mib=1024\nERR invalid reserve\n") == std::string::npos) return 12;
     if (!model.closed || model.checkpoints < 2) return 11;
     if (wire.find("T 6\nT 200020\nDONE 2 3 ") == std::string::npos ||
         wire.find("ERR unsupported GEN key\nRESUME 3\nT 5\nT 200020\nDONE 2 3 ") == std::string::npos)

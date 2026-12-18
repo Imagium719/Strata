@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <map>
+#include <memory>
 #include <bitset>
 #include <span>
 #include <vector>
@@ -31,6 +32,21 @@ class Residency {
 
     ~Residency();
     void open(int first, const std::vector<Plan>& plans, bool adaptive, bool rp_cache = false);
+    // Opt in before open(). Keep the slot ids reserved while segmented
+    // VRAM is unmapped. A parked slot has one pinned copy and no GPU pointer.
+    void segment(size_t bytes) { cache_.set_segment_bytes(bytes); }
+    bool segmented() const { return cache_.segmented(); }
+    size_t mapped() const { return cache_.mapped_bytes(); }
+    size_t full_bytes() const { return cache_.full_bytes(); }
+    int slots() const { return int(cache_.slots()); }
+    int full_slots() const { return int(cache_.full_slots()); }
+    bool full(int layer) const;
+    size_t parked_bytes() const;
+    size_t shrink_cost() const;
+    size_t grow_cost() const;
+    void release_segment();
+    void restore_segment();
+
     // The caller owns the pinned complements until the end of inference.
     void bind_host(int layer, unsigned char* base, std::span<unsigned char* const> staging = {},
                    std::span<const unsigned char> helpers = {});
@@ -54,8 +70,18 @@ class Residency {
         std::array<unsigned char, Experts> prior{};
         int pending = 0;
         bool bound = false;
-        std::bitset<Experts> staged;
+        std::bitset<Experts> staged, parked;
     };
+    struct FreePinned {
+        void operator()(unsigned char* data) const { cudaFreeHost(data); }
+    };
+    struct Segment {
+        size_t mapped, keep;
+        int begin, end;
+        std::unique_ptr<unsigned char, FreePinned> copy;
+    };
+    std::vector<Segment> released_;
+    void update_segment(const Segment& segment, bool restore);
     struct Scratch {
         unsigned char* allocation = nullptr;
         unsigned char* free = nullptr;

@@ -23,6 +23,10 @@ def engine_args(cfg):
     args = list(cfg["args"])
     if len(args) < 2 or args[0] != "--model" or "--batch" in args:
         raise ValueError("MiniMax M2 needs --model MODEL and --prefill-batch for the prompt chunk size")
+    if cfg.get("vram_elastic") is True and "--vram-elastic" not in args:
+        args.append("--vram-elastic")
+        if cfg.get("vram_segment_mib") is not None and "--vram-segment-mib" not in args:
+            args.extend(["--vram-segment-mib", str(int(cfg["vram_segment_mib"]))])
     return args
 
 
