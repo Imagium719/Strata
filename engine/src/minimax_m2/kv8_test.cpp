@@ -12,7 +12,7 @@
 namespace {
 using namespace mm2;
 constexpr int Batch = 256, Offset = 359, Stride = Offset + ChatLimit;
-static_assert(kv_words(Stride, true) * 32 == kv_words(Stride, false) * 17);
+static_assert(kv_words(Stride, Kv::Q8) * 32 == kv_words(Stride, Kv::F16) * 17);
 
 void check(cudaError_t status) {
     if (status != cudaSuccess) {
@@ -28,7 +28,7 @@ template <class T> T* allocate(size_t n) {
 }
 
 struct Reference {
-    std::vector<half> buffer = std::vector<half>(kv_words(Stride, true));
+    std::vector<half> buffer = std::vector<half>(kv_words(Stride, Kv::Q8));
     signed char* codes = reinterpret_cast<signed char*>(buffer.data());
     half* scale = buffer.data() + Stride * KV;
 
@@ -84,7 +84,7 @@ int main() {
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) return 77;
     using namespace mm2;
     Reference ref;
-    constexpr size_t words = kv_words(Stride, true);
+    constexpr size_t words = kv_words(Stride, Kv::Q8);
     constexpr int capacity = Batch * Top * Hidden;
     std::mt19937 rng(8123);
     std::uniform_real_distribution<float> unit(-1.1f, 1.1f);
@@ -111,11 +111,11 @@ int main() {
         check(cudaMemcpyAsync(q, query.data(), 4 * rows * Q, cudaMemcpyHostToDevice, s));
         check(cudaMemcpyAsync(k, key.data(), 4 * rows * KV, cudaMemcpyHostToDevice, s));
         check(cudaMemcpyAsync(v, val.data(), 4 * rows * KV, cudaMemcpyHostToDevice, s));
-        attention(q, k, v, cache, pos, y, s, rows, Offset, Stride, scratch, {}, true);
+        attention(q, k, v, cache, pos, y, s, rows, Offset, Stride, scratch, {}, Kv::Q8);
         check(cudaMemcpyAsync(result.data(), y, 4 * rows * Q, cudaMemcpyDeviceToHost, s));
         if (rows == 1) {
             check(cudaMemsetAsync(y, 0xff, Q * sizeof(float), s));
-            attention(q, k, v, cache, pos, y, s, rows, Offset, Stride, scratch, {}, true, false, true);
+            attention(q, k, v, cache, pos, y, s, rows, Offset, Stride, scratch, {}, Kv::Q8, false, true);
             check(cudaMemcpyAsync(grouped.data(), y, Q * sizeof(float), cudaMemcpyDeviceToHost, s));
             check(cudaStreamSynchronize(s));
             if (pos < 256 || pos >= ShortContext) {
@@ -130,7 +130,7 @@ int main() {
         }
         if (rows >= 32 && pos + rows <= ShortContext) {
             check(cudaMemsetAsync(y, 0xff, 4 * rows * Q, s));
-            attention(q, k, v, cache, pos, y, s, rows, Offset, Stride, scratch, {prefill, capacity}, true);
+            attention(q, k, v, cache, pos, y, s, rows, Offset, Stride, scratch, {prefill, capacity}, Kv::Q8);
             check(cudaMemcpyAsync(grouped.data(), y, 4 * rows * Q, cudaMemcpyDeviceToHost, s));
             check(cudaStreamSynchronize(s));
             if (std::memcmp(result.data(), grouped.data(), 4 * rows * Q)) {

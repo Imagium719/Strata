@@ -16,6 +16,8 @@ def add_parser(sp):
     p.add_argument("--exe", type=Path, help="path to strata-minimax-m2 built with CMake")
     p.add_argument("--gpu", default="0", help="GPU numbers in PCI order, e.g. 0,1")
     p.add_argument("--context", type=int, help="total context in tokens (default from bundle)")
+    p.add_argument("--kv", choices=("f16", "q8_0", "int8", "q4_0", "k8v4"), default="q8_0",
+                   help="KV cache format (default q8_0)")
     p.add_argument("--prefill-batch", type=int, default=1024, help="tokens per prompt chunk")
     p.add_argument("--vram-mib", type=int, help="optional per-card VRAM cap")
     p.add_argument("--decode-graph", action="store_true",
@@ -70,6 +72,9 @@ def config(a):
         args.extend(["--adaptive", "--rp-cache"])
     args.extend(["--balance-layers", "--kv8", "--split-decode", "--fast-attention", "--fast-experts",
                  "--fast-projections", "--context", str(ctx), "--prefill-batch", str(a.prefill_batch)])
+    if a.kv not in ("q8_0", "int8"):
+        i = args.index("--kv8")
+        args[i:i+1] = ["--kv", a.kv]
     if a.decode_graph:
         args.append("--decode-graph")
     if a.cpu_experts is not None:

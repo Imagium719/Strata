@@ -14,8 +14,8 @@ __device__ __forceinline__ void mm2_mma(float* acc, unsigned lo, unsigned hi, un
                  : "r"(lo), "r"(hi), "r"(b));
 }
 
-template <bool Packed>
-__global__ void __launch_bounds__(192, 2) tensor_prefill(const float* __restrict__ q, KVView<Packed> cache,
+template <Kv Mode>
+__global__ void __launch_bounds__(192, 2) tensor_prefill(const float* __restrict__ q, KVView<Mode> cache,
                                                         int pos, float* __restrict__ y, int base, int rows) {
     static_assert(Head == 128 && HeadsPerKV == 6);
     constexpr int Tile = 32;

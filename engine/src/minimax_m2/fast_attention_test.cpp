@@ -28,7 +28,7 @@ double run(bool kv8, int repeats) {
     std::mt19937 rng(1780);
     std::normal_distribution<float> normal;
     std::vector<float> q(Batch * Q), k(Batch * KV), v(Batch * KV), gold(Batch * Q), trial(Batch * Q);
-    std::vector<half> hist(kv_words(Stride, kv8));
+    std::vector<half> hist(kv_words(Stride, kv8 ? Kv::Q8 : Kv::F16));
     if (kv8) {
         auto bytes = reinterpret_cast<signed char*>(hist.data());
         for (int i = 0; i < Stride * KV * 2; ++i) bytes[i] = short(std::clamp(normal(rng) * 34.f, -127.f, 127.f));
@@ -59,7 +59,7 @@ double run(bool kv8, int repeats) {
         auto measure = [&](bool tc, std::vector<float>& y) {
             auto dispatch = [&] {
                 attention(query, key, value, cache, pos, result, s, rows, Base, Stride, scratch, {workspace, Capacity},
-                          kv8, tc);
+                          kv8 ? Kv::Q8 : Kv::F16, tc);
             };
             check(cudaMemsetAsync(result, 0xff, y.size() * sizeof(float), s));
             dispatch();

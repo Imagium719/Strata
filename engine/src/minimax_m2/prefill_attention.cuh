@@ -1,8 +1,8 @@
 // Used inside ops.cu, in the anonymous namespace. Separate QK and PV so
 // all six query heads can share a KV head without keeping 6 x 8192 floats
 // in shared memory. Preserve gqa's FP32 dot, softmax and accumulation order.
-template <bool Packed>
-__global__ void prefill_scores(const float* __restrict__ q, KVView<Packed> cache, int length,
+template <Kv Mode>
+__global__ void prefill_scores(const float* __restrict__ q, KVView<Mode> cache, int length,
                                int base, int pitch, float* __restrict__ scores) {
     constexpr int W = HeadsPerKV;
     static_assert(Threads == 2 * Head && W == 6);
@@ -74,8 +74,8 @@ __global__ void prefill_scores(const float* __restrict__ q, KVView<Packed> cache
     }
 }
 
-template <bool Packed>
-__global__ void prefill_values(const float* __restrict__ scores, KVView<Packed> cache, int length,
+template <Kv Mode>
+__global__ void prefill_values(const float* __restrict__ scores, KVView<Mode> cache, int length,
                                float* __restrict__ out, int base, int pitch) {
     constexpr int W = HeadsPerKV;
     const int j = threadIdx.x, row = blockIdx.y;

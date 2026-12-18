@@ -98,7 +98,7 @@ int main() {
             check(cudaStreamSynchronize(s));
             if (rows == 1) {
                 check(cudaMemsetAsync(y, 0xff, Q * sizeof(float), s));
-                attention(q, k, v, cache, pos, y, s, rows, start, stride, scratch, {}, false, false, true);
+                attention(q, k, v, cache, pos, y, s, rows, start, stride, scratch, {}, Kv::F16, false, true);
                 check(cudaMemcpyAsync(grouped.data(), y, Q * sizeof(float), cudaMemcpyDeviceToHost, s));
                 check(cudaStreamSynchronize(s));
                 if (pos < 512 || pos >= ShortContext) {

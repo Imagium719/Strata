@@ -1,4 +1,6 @@
 #include "ops.hpp"
+#include "strata/kernels/kv_q4_group.cuh"
+#include <stdexcept>
 #include <algorithm>
 #include <math_constants.h>
 #include <type_traits>
@@ -55,8 +57,8 @@ __global__ void append_kv(const float* k, const float* v, half* cache, Position 
 #include "kv_cache.cuh"
 
 // One block per query head per row. Future KV rows must remain invisible.
-template <bool Packed, class Length>
-__global__ void gqa(const float* q, KVView<Packed> cache, Length end, float* out, int base) {
+template <Kv Mode, class Length>
+__global__ void gqa(const float* q, KVView<Mode> cache, Length end, float* out, int base) {
     q += blockIdx.y * Q;
     out += blockIdx.y * Q;
     const int length = length_of(end) + blockIdx.y;
@@ -102,8 +104,8 @@ __global__ void gqa(const float* q, KVView<Packed> cache, Length end, float* out
 #include "prefill_attention.cuh"
 #include "fast_attention.cuh"
 
-template <bool Packed>
-void attend(const float* q, KVView<Packed> cache, int pos, float* y, cudaStream_t s, int rows,
+template <Kv Mode>
+void attend(const float* q, KVView<Mode> cache, int pos, float* y, cudaStream_t s, int rows,
             int base, float* scratch, std::span<float> prefill, bool tensor, bool split_decode) {
     if (tensor && rows >= 16) {
         tensor_prefill<<<dim3(KV / Head, (rows + 15) / 16), 192, 0, s>>>(q, cache, pos, y, base, rows);
@@ -113,7 +115,7 @@ void attend(const float* q, KVView<Packed> cache, int pos, float* y, cudaStream_
     // head. On decode, reuse the long-context GQA split across nonempty tiles.
     // Use the existing reduction order if no scratch is available.
     const int length = pos + rows;
-    const bool split = split_decode && rows == 1 && scratch && length > short_decode_limit(Packed, true);
+    const bool split = split_decode && rows == 1 && scratch && length > short_decode_limit(Mode, true);
     if (length <= ShortContext && !split) {
         // One extra float at the end of each aligned row stores its denominator.
         const int pitch = (pos + rows + 32) & ~31;
@@ -136,8 +138,8 @@ void attend(const float* q, KVView<Packed> cache, int pos, float* y, cudaStream_
     }
 }
 
-template <bool Packed>
-void decode(const float* q, KVView<Packed> cache, const int* position, float* y, cudaStream_t stream,
+template <Kv Mode>
+void decode(const float* q, KVView<Mode> cache, const int* position, float* y, cudaStream_t stream,
             float* scratch, int short_limit, bool tiled) {
     if (!tiled) {
         gqa<<<Q / Head, Threads, short_limit * sizeof(float), stream>>>(q, cache, position, y, 0);
@@ -146,28 +148,54 @@ void decode(const float* q, KVView<Packed> cache, const int* position, float* y,
     attend_tiles<<<dim3(KV / Head, 1, AttentionParts), Head, 0, stream>>>(q, cache, position, y, 0, scratch);
     merge_tiles<<<NumHeads, Head, 0, stream>>>(scratch, position, y);
 }
+template <Kv Mode, class Position, class Run>
+void with_cache(const float* q, const float* k, const float* v, half* cache, Position position,
+                float* y, cudaStream_t stream, int stride, int rows, float* rotated_q, Run run) {
+    if constexpr (Mode == Kv::F16)
+        append_kv<<<rows * KV / Threads, Threads, 0, stream>>>(k, v, cache, position, stride);
+    else if constexpr (Mode == Kv::Q8)
+        append_kv8<<<rows * KV / Threads, Threads, 0, stream>>>(k, v, cache, position, stride);
+    else {
+        append_kv4<Mode><<<rows, dim3(32, KV/Head), 0, stream>>>(k, v, cache, position, stride);
+        if constexpr (Mode == Kv::Q4) {
+            rotate_heads<<<rows * (Q/Head/8), dim3(32, 8), 0, stream>>>(q, rotated_q);
+            q = rotated_q;
+        }
+    }
+    run(q, KVView<Mode>{cache, stride});
+    if constexpr (Mode == Kv::Q4 || Mode == Kv::K8V4)
+        rotate_heads<<<rows * (Q/Head/8), dim3(32, 8), 0, stream>>>(y, y);
+}
+
+template <class Position, class Run>
+void dispatch(Kv mode, const float* q, const float* k, const float* v, half* cache, Position position,
+              float* y, cudaStream_t stream, int stride, int rows, float* rotated_q, Run run) {
+    if (mode == Kv::Q4 && !rotated_q) throw std::invalid_argument("Q4 KV requires query workspace");
+    auto launch = [&]<Kv Mode>() {
+        with_cache<Mode>(q, k, v, cache, position, y, stream, stride, rows, rotated_q, run);
+    };
+    switch (mode) {
+        case Kv::F16: launch.template operator()<Kv::F16>(); break;
+        case Kv::Q8: launch.template operator()<Kv::Q8>(); break;
+        case Kv::Q4: launch.template operator()<Kv::Q4>(); break;
+        case Kv::K8V4: launch.template operator()<Kv::K8V4>(); break;
+    }
+}
 } // namespace
 
 void decode_attention(const float* q, const float* k, const float* v, half* cache, const int* position,
-                      float* y, cudaStream_t stream, int stride, float* scratch, bool kv8,
-                      int short_limit, bool tiled) {
-    if (kv8) {
-        append_kv8<<<KV / Threads, Threads, 0, stream>>>(k, v, cache, position, stride);
-        decode(q, KVView<true>{cache, stride}, position, y, stream, scratch, short_limit, tiled);
-    } else {
-        append_kv<<<KV / Threads, Threads, 0, stream>>>(k, v, cache, position, stride);
-        decode(q, KVView<false>{cache, stride}, position, y, stream, scratch, short_limit, tiled);
-    }
+                      float* y, cudaStream_t stream, int stride, float* scratch, Kv mode,
+                      int short_limit, bool tiled, float* rotated_q) {
+    dispatch(mode, q, k, v, cache, position, y, stream, stride, 1, rotated_q, [&](const float* x, auto view) {
+        decode(x, view, position, y, stream, scratch, short_limit, tiled);
+    });
 }
 void attention(const float* q, const float* k, const float* v, half* cache, int pos, float* y, cudaStream_t s, int rows,
-               int base, int stride, float* scratch, std::span<float> prefill, bool kv8, bool tensor, bool split_decode) {
-    if (kv8) {
-        append_kv8<<<rows * KV / Threads, Threads, 0, s>>>(k, v, cache, base + pos, stride);
-        attend(q, KVView<true>{cache, stride}, pos, y, s, rows, base, scratch, prefill, tensor, split_decode);
-    } else {
-        append_kv<<<rows * KV / Threads, Threads, 0, s>>>(k, v, cache, base + pos, stride);
-        attend(q, KVView<false>{cache, stride}, pos, y, s, rows, base, scratch, prefill, tensor, split_decode);
-    }
+               int base, int stride, float* scratch, std::span<float> prefill, Kv mode, bool tensor, bool split_decode,
+               float* rotated_q) {
+    dispatch(mode, q, k, v, cache, base + pos, y, s, stride, rows, rotated_q, [&](const float* x, auto view) {
+        attend(x, view, pos, y, s, rows, base, scratch, prefill, tensor, split_decode);
+    });
 }
 
 void residual(float* x, const float* y, cudaStream_t s, int rows) {

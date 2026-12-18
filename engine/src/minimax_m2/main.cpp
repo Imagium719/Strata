@@ -148,13 +148,14 @@ struct Card {
         return p;
     }
     float *x, *norm, *q, *k, *v, *att, *tmp, *logits, *weights, *parts;
-    float* attention_scratch = nullptr;
+    float *attention_scratch = nullptr, *rotated_q = nullptr;
+    std::span<float> prefill_work;
     Byte *quant, *scratch, *staging;
     int *positions, *ids, *indices, *tokens, *groups;
     unsigned long long* pointers;
     unsigned long long host_pointers[Top];
     void init(int id, int count, size_t biggest, int capacity, int stride, bool output,
-              bool kv8, bool fast_experts) {
+              Kv mode, bool fast_experts) {
         GPU(cudaSetDevice(id));
         cudaDeviceProp prop{};
         GPU(cudaGetDeviceProperties(&prop, id));
@@ -191,8 +192,14 @@ struct Card {
         GPU(cudaMemset(tokens, 0, Top * sizeof(int)));
         staging = allocate<Byte>(Top * biggest);
         moe.init(capacity, staging, biggest, fast_experts);
+        prefill_work = moe.workspace();
+        if (mode == Kv::Q4) {
+            auto storage = prefill_work.last(size_t(capacity)*Q);
+            rotated_q = storage.data();
+            prefill_work = prefill_work.first(prefill_work.size() - storage.size());
+        }
         GPU(cudaStreamSynchronize(nullptr));
-        fixed += size_t(count) * kv_words(stride, kv8) * sizeof(half);
+        fixed += size_t(count) * kv_words(stride, mode) * sizeof(half);
     }
 };
 
@@ -224,7 +231,8 @@ struct Model {
     size_t cpu_limit = 0;
     std::unique_ptr<CpuExperts> cpu_experts;
     bool decode_graph = false, resident_graph = false;
-    bool balance_layers = false, kv8 = false, fast_attention = false, fast_experts = false, split_decode = false;
+    Kv mode = Kv::F16;
+    bool balance_layers = false, fast_attention = false, fast_experts = false, split_decode = false;
     int count_experts = Experts;
 #ifdef MM2_EXPERT_OFFSETS
     std::string expert_offsets;
@@ -466,13 +474,13 @@ void Model::load(const std::string& path, bool plan) {
     for (int d = 0; d < n_cards; d++) {
         Card& c = cards[d];
         c.init(d, balance_layers ? 0 : cuts[d + 1] - cuts[d], biggest, capacity, stride, d + 1 == n_cards,
-               kv8, fast_experts);
+               mode, fast_experts);
         if (decode_graph)
             c.graph.init({c.ids, c.indices, c.tokens, c.norm, c.weights, c.parts, c.tmp, c.staging, c.quant,
                           c.scratch, biggest});
         if (split_decode && !c.attention_scratch) {
             // The expert outputs are dead when attention starts. Both use the card stream.
-            auto workspace = c.moe.workspace();
+            auto workspace = c.prefill_work;
             c.attention_scratch = workspace.size() >= AttentionScratch
                                   ? workspace.data() : c.allocate<float>(AttentionScratch);
         }
@@ -500,7 +508,7 @@ void Model::load(const std::string& path, bool plan) {
         budgets[d] = room - c.fixed - Reserve;
     }
     if (balance_layers) {
-        for (auto& l : footprint) l.mandatory += kv_words(stride, kv8) * sizeof(half);
+        for (auto& l : footprint) l.mandatory += kv_words(stride, mode) * sizeof(half);
         auto split = split_by_bytes(footprint, budgets);
         std::copy(split.begin(), split.end(), cuts.begin());
         for (int d = 0; d < n_cards; ++d) {
@@ -586,7 +594,7 @@ void Model::load(const std::string& path, bool plan) {
         for (auto& [name, t] : dir)
             if (owner.at(name) == d && t.layer < 0) t.gpu = c.allocate<Byte>(t.bytes + t.pad);
         // A capture-only long prefill can reuse the same allocation across layer groups.
-        size_t layer_kv = kv_words(stride, kv8);
+        size_t layer_kv = kv_words(stride, mode);
         int count = cuts[d + 1] - cuts[d];
         require(!capture_context || size_t(count) * stride >= size_t(capture_context),
                 "capture context exceeds the KV space on a card");
@@ -759,7 +767,7 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
 
     bool use_fast_projections = fast_projections;
     bool graph = decode_graph && !prompt && rows == 1 && !req && !window && !routes;
-    const int short_limit = short_decode_limit(kv8, split_decode);
+    const int short_limit = short_decode_limit(mode, split_decode);
     const bool tiled = pos >= short_limit;
     CpuExperts* cpu = nullptr;
     if (c.schedule.cpu_percent && !req && !window) {
@@ -787,14 +795,14 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
                 const char* value = std::getenv("STRATA_MM2_GQA");
                 return value && !std::strcmp(value, "1");
             }();
-            half* kv = window ? layers[cuts[d]].kv + size_t(i - first) * kv_words(window, kv8) : l.kv;
+            half* kv = window ? layers[cuts[d]].kv + size_t(i - first) * kv_words(window, mode) : l.kv;
             if (graph)
                 decode_attention(c.q, c.k, c.v, kv, c.positions, c.att, s, stride, c.attention_scratch,
-                                 kv8, short_limit, tiled);
+                                 mode, short_limit, tiled, c.rotated_q);
             else
                 attention(c.q, c.k, c.v, kv, pos, c.att, s, rows, req ? req->base : 0, window ? window : stride,
-                          c.attention_scratch, grouped_gqa ? c.moe.workspace() : std::span<float>{},
-                          kv8, fast_attention, split_decode && !prompt);
+                          c.attention_scratch, grouped_gqa ? c.prefill_work : std::span<float>{},
+                          mode, fast_attention, split_decode && !prompt, c.rotated_q);
             K::quantize_q8_1_rows(c.att, rows, Q, c.quant, s);
             dense_q8(l.weights.at("attn_output.weight"), c.quant, c.tmp, Q, Hidden, rows, s, use_fast_projections);
             residual(c.x, c.tmp, s, rows);
@@ -1122,7 +1130,7 @@ int main(int argc, char** argv) try {
     // This affects only this standalone process. Honor an external override.
     require(setenv("STRATA_KQ_SPLIT", "1", 0) == 0, "cannot select K-quant kernels");
     require(argc >= 3, "usage: strata-minimax-m2 --serve --model MODEL | MODEL --plan | --study [--kv-pool N] [--study-lanes N] [--capture-context N] [--capture-pipeline] | --chat [--context N] | N_NEW [--batch 1..1024] "
-                       "[--cpu-experts WORKERS|auto] [--pcie-frac FRAC|auto] [--cpu-prefill 1..8] [--prefill-pipe auto|RATIO] [--cpu-expert-kib MAX] [--cpu-expert-pct PERCENT] [--adaptive] [--rp-cache] [--vram-mib N] [--balance-layers] [--kv8] [--cache-order FILE] [--compare] "
+                       "[--cpu-experts WORKERS|auto] [--pcie-frac FRAC|auto] [--cpu-prefill 1..8] [--prefill-pipe auto|RATIO] [--cpu-expert-kib MAX] [--cpu-expert-pct PERCENT] [--adaptive] [--rp-cache] [--vram-mib N] [--balance-layers] [--kv f16|q8_0|q4_0|k8v4] [--cache-order FILE] [--compare] "
                        "[--fast-projections] [--fast-attention] [--fast-experts] [--split-decode] [--decode-graph] [--route-stats NEW.csv] "
 #ifdef MM2_EXPERT_OFFSETS
                        "[--expert-offsets FILE] "
@@ -1176,7 +1184,14 @@ int main(int argc, char** argv) try {
         } else if (arg == "--balance-layers") {
             model.balance_layers = true;
         } else if (arg == "--kv8") {
-            model.kv8 = true;
+            model.mode = Kv::Q8;
+        } else if (arg == "--kv") {
+            const std::string format = value();
+            if (format == "f16") model.mode = Kv::F16;
+            else if (format == "q8_0" || format == "int8") model.mode = Kv::Q8;
+            else if (format == "q4_0") model.mode = Kv::Q4;
+            else if (format == "k8v4") model.mode = Kv::K8V4;
+            else throw std::invalid_argument("unknown KV format " + format);
         } else if (arg == "--decode-graph") {
             model.decode_graph = true;
         } else if (arg == "--split-decode") {
@@ -1260,13 +1275,12 @@ int main(int argc, char** argv) try {
             "--capture-pipeline requires --capture-context covering the pool and a batch up to 256");
     // Keep all layers' KV live so every chunk can pass to the next card immediately.
     if (model.capture_pipeline) model.stride = model.capture_context;
-    require(!(model.kv8 || model.fast_attention || model.fast_experts || model.split_decode) || !model.capture_context,
+    require(!(model.mode != Kv::F16 || model.fast_attention || model.fast_experts || model.split_decode) || !model.capture_context,
             "use the reference attention, experts and FP16 KV to capture calibration inputs");
-    if (model.split_decode) std::cerr << "Split decode attention beyond " << (model.kv8 ? 256 : 512) << " positions\n";
+    if (model.split_decode) std::cerr << "Split decode attention beyond " << short_decode_limit(model.mode, true) << " positions\n";
     if (model.fast_experts) std::cerr << "Tensor core experts for supported groups at 128 or more rows\n";
     if (model.fast_attention) std::cerr << "Tensor core attention for prompt chunks of 16 or more rows\n";
-    if (model.kv8)
-        std::cerr << "INT8 KV cache, " << double(Layers * kv_words(model.stride, true) * sizeof(half)) / GiB
+    std::cerr << kv_name(model.mode) << " KV cache, " << double(Layers * kv_words(model.stride, model.mode) * sizeof(half)) / GiB
                   << " GiB across " << Layers << " layers\n";
     require(!model.capture_context || (!model.study_lanes && model.capture_context % 128 == 0 &&
             model.capture_context >= model.stride && model.stride > ShortContext),

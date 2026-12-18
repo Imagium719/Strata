@@ -19,8 +19,8 @@ __device__ __forceinline__ int decode_parts(const int* position) {
     return min(AttentionParts, (*position + Head) / Head);
 }
 
-template <bool Packed, class Length>
-__global__ void attend_tiles(const float* __restrict__ q, KVView<Packed> cache, Length limit,
+template <Kv Mode, class Length>
+__global__ void attend_tiles(const float* __restrict__ q, KVView<Mode> cache, Length limit,
                              float* __restrict__ out, int base, float* __restrict__ partial) {
     constexpr int W = HeadsPerKV;
     const int j = threadIdx.x, row = blockIdx.y, group = blockIdx.x, start = group * Head;

@@ -46,14 +46,14 @@ template <class T> T* alloc(size_t n) {
     return p;
 }
 
-void test_attention(cudaStream_t stream, bool kv8, bool split) {
-    const int limit = short_decode_limit(kv8, split);
-    const auto words = kv_words(ChatLimit, kv8);
+void test_attention(cudaStream_t stream, Kv mode, bool split) {
+    const int limit = short_decode_limit(mode, split);
+    const auto words = kv_words(ChatLimit, mode);
     auto ref = alloc<half>(words), got = alloc<half>(words);
     check(cudaMemset(ref, 0x19, words * sizeof(half)));
     check(cudaMemset(got, 0x19, words * sizeof(half)));
     auto x = alloc<float>(Q+2*KV), a = alloc<float>(Q), b = alloc<float>(Q);
-    auto scratch = alloc<float>(AttentionScratch);
+    auto scratch = alloc<float>(AttentionScratch), rotated = alloc<float>(Q);
     auto pos = alloc<int>(1);
     std::mt19937 rng(972);
     std::vector<float> input(Q+2*KV), left(Q), right(Q);
@@ -64,11 +64,11 @@ void test_attention(cudaStream_t stream, bool kv8, bool split) {
         for (auto& value : input) value = std::uniform_real_distribution<float>(-1, 1)(rng);
         check(cudaMemcpy(x, input.data(), input.size()*sizeof(float), cudaMemcpyHostToDevice));
         check(cudaMemcpy(pos, &i, sizeof(i), cudaMemcpyHostToDevice));
-        attention(x, x+Q, x+Q+KV, ref, i, a, stream, 1, 0, ChatLimit, scratch, {}, kv8, false, split);
+        attention(x, x+Q, x+Q+KV, ref, i, a, stream, 1, 0, ChatLimit, scratch, {}, mode, false, split, rotated);
         auto& graph = graphs[i >= limit];
         if (!graph.valid()) {
             if (!graph.begin(stream, error)) throw std::runtime_error(error);
-            decode_attention(x, x+Q, x+Q+KV, got, pos, b, stream, ChatLimit, scratch, kv8, limit, i >= limit);
+            decode_attention(x, x+Q, x+Q+KV, got, pos, b, stream, ChatLimit, scratch, mode, limit, i >= limit, rotated);
             if (!graph.end(stream, error)) throw std::runtime_error(error);
         }
         if (!graph.launch(stream, error)) throw std::runtime_error(error);
@@ -86,8 +86,8 @@ void test_attention(cudaStream_t stream, bool kv8, bool split) {
         check(cudaMemcpy(v.data(), got+start, bytes, cudaMemcpyDeviceToHost));
         assert(!std::memcmp(u.data(), v.data(), bytes));
     }
-    for (void* p : std::vector<void*>{ref, got, x, a, b, scratch, pos}) check(cudaFree(p));
-    std::printf("decode attention kv8=%d split=%d passed\n", kv8, split);
+    for (void* p : std::vector<void*>{ref, got, x, a, b, scratch, pos, rotated}) check(cudaFree(p));
+    std::printf("decode attention kv=%s split=%d passed\n", kv_name(mode), split);
 }
 
 void test_experts(cudaStream_t stream, int pct, int gate = 16, int down = 16, int width = 256) {
@@ -224,7 +224,7 @@ int main() {
     test_experts(stream, 45);
     test_experts(stream, 100);
 #endif
-    for (bool kv8 : {false, true})
-        for (bool split : {false, true}) test_attention(stream, kv8, split);
+    for (Kv mode : {Kv::F16, Kv::Q8, Kv::Q4, Kv::K8V4})
+        for (bool split : {false, true}) test_attention(stream, mode, split);
     check(cudaStreamDestroy(stream));
 }
