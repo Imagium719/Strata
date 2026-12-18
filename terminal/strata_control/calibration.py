@@ -115,7 +115,8 @@ def preview(ref: str) -> dict:
             "model_name": cfg.get("model_name"), "backend": cfg.get("backend") or "unverified",
             "devices_selected": cfg.get("gpu"), "tool": "tools/calibrate.py",
             "tool_available": _tools_available(),
-            "estimated_minutes": [15, 30], "requires_exclusive_engine": True,
+            "estimated_minutes": None if cfg.get("arch") == "minimax-m2" else [15, 30],
+            "requires_exclusive_engine": True,
             "settings_measured": knobs,
             "component_preflight": components, "hardware_identity": "unverified_until_measurement",
             "would_start_engine": False, "would_write_config": False}

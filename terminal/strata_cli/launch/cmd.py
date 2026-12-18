@@ -647,6 +647,15 @@ def roles_line(s: S.LaunchSettings, catalog) -> str | None:
     if not (s.gpu_roles or s.gpus) or catalog is None:
         return None
     try:
+        if s.family == "minimax-m2":
+            from strata_cli.launch import minimax
+            devices, helpers = minimax.cards(s)
+            flags = {**helpers, **s.extra}
+            layer, cache = [], []
+            for i, device in enumerate(devices):
+                helper = f"--expert-cache-device{i}" in flags or str(flags.get("--peer-device")) == str(i)
+                (cache if helper else layer).append(str(device))
+            return "Layer GPUs in --gpu order " + ",".join(layer) + ("  Helper GPUs " + ",".join(cache) if cache else "")
         from strata_control import gpu_roles
         comp = catalog.computer()
         keep = {int(g) for g in (s.gpus or [])} | {int(k) for k in (s.gpu_roles or {})}

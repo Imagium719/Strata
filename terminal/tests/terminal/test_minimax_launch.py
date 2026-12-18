@@ -43,6 +43,13 @@ class MiniMaxLaunch(unittest.TestCase):
         self.assertEqual(json.loads(out)["ok"], ok)
         return json.loads(out)
 
+    def test_launch_shows_actual_layer_order(self):
+        from strata_cli.launch.cmd import roles_line
+        s = settings.LaunchSettings(family=bundles.FAMILY, gpus=[1, 0])
+        self.assertEqual(roles_line(s, self.cat), "Layer GPUs in --gpu order 1,0")
+        s.extra = {"--peer-device": "1"}
+        self.assertEqual(roles_line(s, self.cat), "Layer GPUs in --gpu order 1  Helper GPUs 0")
+
     def test_cpu_placement(self):
         args = ["--family", "minimax-m2", "--model-path", str(self.root), "--plan"]
         config = self.cli(*args, "--set", "pool-workers=auto", "--set", "pool-cores=2-14:2",

@@ -48109,6 +48109,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MM2_GPU_GREEDY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/minimax_m2/main.cpp",
+     "line": 1869,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "engine/src/minimax_m2",
+   "note": "Set to 0 to compare the CPU argmax with the GPU greedy path for MiniMax graph decode.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MM2_GQA",
    "backends": [
     "cuda-hip"
@@ -48189,6 +48217,34 @@
    "status": "research",
    "owner": "engine/experimental/minimax_m2",
    "note": "Enables fused grouped IQ prefill in the experimental SM75 M2 build. Only available when built with STRATA_MM2_IQ_PREFILL. STRATA_EXP_MODE takes precedence.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MM2_RESIDENT_GRAPH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/minimax_m2/main.cpp",
+     "line": 1863,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "engine/src/minimax_m2",
+   "note": "Set to 0 to read expert IDs back even when all experts fit in VRAM during MiniMax graph decode.",
    "retire_after": "",
    "retired_in": ""
   },

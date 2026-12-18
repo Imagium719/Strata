@@ -1298,7 +1298,10 @@ def _calibration(a: argparse.Namespace) -> int:
     else:
         print(f"Calibration plan for {plan['model_name'] or Path(plan['source_config']).name}")
         print(f"Run config: {plan['source_config']}")
-        print("Measure engine settings for roughly 15–30 minutes with exclusive GPU access.")
+        if plan.get("estimated_minutes") is None:
+            print("Use exclusive GPU access. Time depends on how often the model must reload and how fast it loads.")
+        else:
+            print("Measure engine settings for roughly 15–30 minutes with exclusive GPU access.")
         print("This preview did not start the engine or change configuration.")
         if not components["ok"]:
             print("Required components are missing; run strata doctor --profile first.")

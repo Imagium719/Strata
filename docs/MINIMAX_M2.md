@@ -1,18 +1,33 @@
-# MiniMax M2.7 on this branch
+# MiniMax M2.7 on Linux with NVIDIA GPUs
 
-This branch adds a Linux CUDA engine for local MiniMax M2.7 text chat. It uses a
-prebuilt RP bundle, one active conversation at a time, and enough system RAM
-for every expert that does not fit on the GPUs. The weights stay in GPU or
-pinned host memory after loading. There is no disk tier during generation.
+This fork adds a text model to Strata. Use the source checkout for the
+engine, Terminal, server and desktop host. The upstream installers and model
+catalog have their own list of supported models. No weights are included here.
 
-The command below runs from a source checkout. The upstream installers, model
-catalog and automatic downloads still cover their original models.
+## Choose a model
 
-## Build
+* For **Unsloth MiniMax-M2.7 UD-Q4_K_M**, put every GGUF shard in one
+  directory. Select the directory or any shard. The Terminal uses the
+  embedded tokenizer and chat template. The tested set takes 130.54 GiB
+  on disk. Check available RAM as well as VRAM before loading.
+* A **mixed-width RP bundle** has a `model.json`, one `.m2rp` weight
+  file, a matching expert order, `tokenizer.json` and `chat_template.jinja`.
+  Select the directory or its `.m2rp` file. The manifest supplies `name`,
+  `model`, `file_bytes`, `order` and `context`. These bundles contain experts
+  with different widths and quantization formats. A regular GGUF needs no
+  conversion to a bundle.
 
-Use a C++20 compiler, CMake, Ninja, the CUDA toolkit and the Terminal's Python
-dependencies. Set one CUDA architecture matching all selected GPUs. The local
-test setup uses SM75 cards.
+Both paths expect the 62-layer M2.7 architecture with 3,072 hidden channels,
+Q8_0 embeddings and attention weights, and a Q6_K output. The original
+router chooses eight of 256 experts in each layer. The weight reader checks
+the shapes and formats. Other M2 variants or quantizations may fail these
+checks. The engine does not train, quantize or prune the model on startup.
+
+## Build from the repository root
+
+Use a C++20 compiler, CMake, Ninja, CUDA and Python. Choose one numeric
+CUDA architecture matching **all** selected cards. For example, use 75
+for a 2080 Ti or 86 for a 3080. The option is off in the ordinary builds.
 
 ```sh
 python -m pip install -r terminal/requirements.txt
@@ -22,178 +37,154 @@ cmake -S engine -B engine/build/m27 -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build engine/build/m27 --target strata-minimax-m2 -j 4
 ```
 
-The feature is off by default. The Terminal looks for
-`engine/build/m27/src/minimax_m2/strata-minimax-m2`. Pass `--exe PATH` to use
-another build. The installer component is `minimax_m2`.
+The Terminal looks for
+`engine/build/m27/src/minimax_m2/strata-minimax-m2`. To use a different
+file, pass `--engine-path FILE` to `launch` or `--exe FILE` to `minimax-m2`.
+The CMake install component is `minimax_m2`.
 
-## Check memory and start
+## Check the fit and start a server
 
-Set `MODEL` to a directory containing a matching `model.json`, `.m2rp` weight
-file, expert priority file, `tokenizer.json` and `chat_template.jinja`. The
-manifest supplies `name`, `model`, `file_bytes`, `order` and `context`. The
-Terminal uses its own engine and server code. It never starts scripts or
-programs from the bundle by default. Use trusted weight files. The size check
-does not authenticate a bundle.
+Replace the example path and GPU numbers. Use `--gpu 0` for a single card.
+Numbers follow PCI bus order. The engine visits cards in the order you list.
 
 ```sh
-MODEL=/path/to/mindOpen60
-python terminal/strata.py minimax-m2 --model-path "$MODEL" --gpu 0,1 --plan
-python terminal/strata.py minimax-m2 --model-path "$MODEL" --gpu 0,1 --port 8095
+MODEL=/path/to/MiniMax-M2.7-GGUF/UD-Q4_K_M
+python terminal/strata.py minimax-m2 --model-path "$MODEL" --gpu 0,1 \
+  --context 8192 --tier B --plan
 ```
 
-GPU indices follow PCI order. Use `--gpu 0` for one card. Read the planner's
-available RAM check before starting. It includes loading buffers and headroom.
-Use `--context 8192` to set the total token budget and `--prefill-batch 1024`
-to choose a prompt chunk size. `--vram-mib` sets a planning cap per GPU.
-`--thinking off` starts replies with an empty reasoning span. With thinking on,
-allow enough output tokens for the reasoning and the answer.
-
-The server listens on loopback. Stop with Ctrl+C. Pass `--log FILE` to keep
-the engine's placement, transfer and timing counters.
+This runs the engine's planner. Look at the layers, expert slots and
+MiB left on each card and the RAM needed for the remaining weights. If
+tier B will not fit, try a smaller file, more cards or tier C. The
+separate `launch --plan` previews setup and downloads.
 
 ```sh
-curl http://127.0.0.1:8095/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"minimax-m2.7-rp-mindOpen60","messages":[{"role":"user","content":"Write two lines of dialogue."}],"reasoning_effort":"none","temperature":0,"max_tokens":128}'
+python terminal/strata.py launch --family minimax-m2 --model-path "$MODEL" \
+  --gpu 0,1 --context 8192 --tier B --thinking off \
+  --set decode-graph=on --set prefill-pipe=auto \
+  --save-preset m27 --port 8095 --yes --no-tui
+curl http://127.0.0.1:8095/v1/models
 ```
 
-Use `--print-config` to get a JSON configuration for the standard
-`python terminal/serve/server.py --engine strata --config FILE` entry point.
-The profile enables adaptive expert placement, byte-balanced layer splitting,
-8-bit KV, split decode attention and the fast prompt kernels. The initial
-expert order must match the model. Promotions exchange whole experts within
-a layer and layout group. The engine does not change their precision or width
-during generation.
+Use the model id returned above in your chat client. The OpenAI base URL
+is `http://127.0.0.1:8095/v1`. For SillyTavern select a chat completions
+connection. Send messages and let the server apply the model's template.
+`--thinking off` starts replies with an empty reasoning span. With thinking
+on, leave output room for both reasoning and the answer.
 
-## Try CUDA graphs during decode
+```sh
+python terminal/strata.py launch --status
+python terminal/strata.py launch --stop --preset m27
+```
 
-Add `--decode-graph` to the Terminal command to try this path. It is off by
-default. The first generation records the operations for each layer. Short
-and long attention use separate graphs, so the first token crossing the
-attention threshold can take longer too. Prompt processing is unchanged.
+The source desktop host accepts a local model through the Models screen.
+Select GPUs, context, KV format, CPU assistance and a RAM limit there.
+A managed download needs an explicit, trusted HTTPS URL ending in
+`/model.json` with the bundle files in the same directory. Supply it as
+`--model-path` to `launch`. SHA-256 entries for the model and assets are
+required for a download. They check the files against that manifest.
+Verify the publisher yourself. No program from a bundle is installed.
 
-The GPU starts work on resident experts while the host arranges transfers
-for the missing ones. Each transfer can overlap other experts. The engine
-still waits for the route and joins all outputs before the next layer.
-The graph reads the current token position and expert placement on every
-replay. The option works with the CPU workers below. Route statistics
-use the ordinary path. On SM75, supported combinations of IQ2_XXS,
-IQ3_XXS and K quants can share two kernels across widths. Other layouts
-use the existing kernels for each group.
+## Tune for this computer
 
-## Try CPU experts during decode
+The best worker count depends on memory bandwidth and how many cores the
+process can use. The PCIe link and expert hit rate also affect the choice.
+Keep the same card order, CPU affinity, RAM budget and context when measuring
+and serving. Stop other heavy work. A sweep can reload the whole model
+several times. Ordinary launches skip this step.
 
-With `STRATA_NATIVE_EXPERTS=ON`, use `--cpu-experts` to choose how many
-workers help the host thread during decode. The host also computes rows.
-It uses the physical core set aside by the Strata pool when available,
-then restores its original CPU affinity before the next prompt.
-For example, try seven workers and cap CPU work at 67% of the weight
-bytes missing from each layer.
+* **Quick tune** is available through `launch --tune quick` and the desktop
+  **Tune model** action. Use `--tune thorough` for more trials. Add
+  `--tune-allow-small` to try placements that can change rounding and replies.
+  `--retune` repeats a measurement. A start can use a saved tuning without
+  measuring again.
+* **Engine calibration** tests the PCIe share, CPU worker count, adaptive
+  expert exchanges and prompt pipeline when applicable. With all experts in
+  VRAM there are no CPU misses to tune. Use the commands below for a separate
+  profile with an explicit review and rollback. The two tuners are alternative
+  workflows. The runtime can also adjust the CPU share as it measures each
+  stage during decode.
 
 ```sh
 python terminal/strata.py minimax-m2 --model-path "$MODEL" --gpu 0,1 \
-  --cpu-experts 7 --cpu-expert-pct 67 --decode-graph --log m2-cpu.log
+  --tier B --context 8192 --decode-graph --prefill-pipe auto \
+  --cpu-experts auto --pcie-frac auto --cpu-prefill 1 --print-config > m27.json
+python terminal/strata.py tune auto m27.json --plan
+python terminal/strata.py engine calibrate --profile m27.json --plan
+python terminal/strata.py engine calibrate --profile m27.json \
+  --measure --exclusive --out m27-result.json
+python terminal/strata.py engine calibrate --profile m27.json --review-result m27-result.json
 ```
 
-Experts stay whole. The engine visits them in pack order and sends each
-missing expert to the CPU if it fits the remaining budget. With a cap below
-100%, a single miss still streams to the GPU. Optionally add
-`--cpu-expert-kib 1024` to keep individual CPU jobs at or below 1 MiB.
-Without either cap, workers handle all misses. Omit `--cpu-experts` and
-both caps to keep the original GPU path. Prompt processing is unchanged.
-
-Workers read pinned RAM while the GPU runs its experts. The GPU combines
-all results in router order. CPU activation quantization and rounding can
-change the generated text. Compare speed and replies on your own prompts.
-In the log, `decode_misses` includes CPU jobs. `decode_cpu` counts those
-jobs when nonzero. `decode_bytes` counts streamed weights, `decode_swaps`
-counts bytes promoted to the GPU and `decode_cpu_result_bytes` counts
-CPU results copied to the GPU.
-
-With adaptive placement, an expert can move from CPU to GPU between two
-requests. The different rounding can then change the reply even at
-temperature zero. For comparisons, add `--fixed-expert-cache` to keep
-the calibrated starting placement. This leaves prompt KV reuse enabled.
-The speed and hit rate can change. For a GPU-only reference, omit the CPU
-options.
-
-### A local decode comparison
-
-These are paired measurements on two 22 GiB RTX 2080 Ti cards, with
-mindOpen60 (59.99 GiB), 8K context and INT8 KV. The host had two Xeon
-E5-2698 v3 CPUs and one 16 GiB DDR4-2133 module per socket. The main
-thread and 15 workers ran on one socket. Each step replayed the same
-token history and expert placement, rotating the run order. The test
-covered 704 decode positions across 20 role-play prompts. It excluded
-loading, prefill, warm-up and cache replacement.
-
-| Decode path | Ordinary, tokens/s | With `--decode-graph`, tokens/s |
-| --- | ---: | ---: |
-| GPU only | 22.91 | 24.28 |
-| `--cpu-experts 15 --cpu-expert-pct 75` | 24.32 | 25.66 |
-
-For each row, enabling graphs preserved every logit in the comparison.
-The two rows can produce different logits. The CPU cap applies to each
-layer. Streamed weights fell from 269.35 to 155.35 MiB per token on
-average. These timings are for this machine and set of prompts.
-
-In a separate run with graphs enabled throughout, caps of 67% and 75%
-gave 25.28 and 25.24 tokens/s. Sending every miss to the CPU gave 24.50
-tokens/s. It took 61.85 ms at the 95th percentile, compared with 53.91 ms
-at 67%. The GPU-only result for that run was 24.21 tokens/s.
-
-## Integration and limits
-
-* `engine/src/minimax_m2` links the Strata engine, including the variable-size
-  ExpertCache, and reuses the Ling router and Hy4 expert heat tracker. The
-  MiniMax forward pass handles its own attention, per-layer expert groups and
-  transfers. The SM75 IQ kernel specialization is private to this target.
-* `terminal/serve/server.py` owns HTTP, streaming, the queue, tokenization,
-  chat templates, cancellation and request statistics. The engine uses the
-  same line protocol and input reader as Ling. It reuses the latest KV prefix.
-  An identical retry can reuse the entire prompt, including its original logits
-  before sampling penalties. A different preceding conversation can change the
-  prefix length and prompt chunk boundaries. With the fast kernels, even greedy
-  answers can vary across those layouts. Match the prefix for comparisons.
-  Decode cache lookups count routed experts for tokens actually fed back into
-  the model. The last emitted token has no KV until the next forward pass.
-* This profile supports text conversations. Tool calling, images, logprobs,
-  logit bias, speculative decoding and continuous batching are unavailable.
-  The launcher expects the RP bundle. Raw GGUF experiments still use the
-  engine directly. A GeForce card of another generation needs its own build.
-
-### Which Strata features work with this model?
-
-For the Linux CUDA path, use the following limits when planning a run. The
-[engine reference](DETAILS.md) describes options across several model families.
-Each shape engine implements its own subset.
-
-| Area | Available here | Still missing for MiniMax |
-| --- | --- | --- |
-| Expert placement | Calibrated initial slots, optional adaptive exchanges, concurrent transfers and GPU work | [Helper GPU caches and peer execution](SECOND_GPU.md) |
-| CPU work | Strata's CPU expert pool during decode, with manual size and percentage limits | CPU prefill sharing and automatic CPU versus PCIe tuning |
-| System RAM | Pinned memory for every expert outside the GPU cache | The [Linux file tier](DETAILS.md#linux-file-tier) and its prefetch path |
-| Context | INT8 KV on the GPUs, reuse of the latest matching prefix | 4-bit KV, mixed K8/V4, host KV streaming, [parking conversations](DETAILS.md#conversation-cache) and restoring session files |
-| Multiple GPUs | [Contiguous layer ranges](MULTI_GPU.md) and pipelined prompt chunks | Per-stage tuning from measured PCIe speeds and automatic pipeline chunk sizing |
-| Serving | Text streaming, cancellation, queueing and sampling controls | Concurrent decode slots, prompt lookup drafting and tool calls |
-| Setup | Source build and the `minimax-m2` command with a local bundle | Desktop catalog, managed downloads and the standard `strata launch` flow |
-
-A queued request waits for the active one. Switching conversations can cost
-a new prefill. With a single request, different GPUs can process different
-prompt chunks at once. Each decode token visits the GPUs in layer order.
-
-For calibration work, build the separate `strata-minimax-m2-probe` target.
-Its `--study` mode enables layer replacement in memory for local sensitivity
-experiments. The serving target leaves those commands disabled.
-
-## Tests
+Use `--exclusive` only with the selected devices free. If you want to use
+the reviewed result, apply it to this profile and serve it directly.
 
 ```sh
-python -m pytest -q terminal/serve/test_minimax_m2.py
+python terminal/strata.py engine calibrate --profile m27.json \
+  --apply-result m27-result.json --exclusive
+python terminal/serve/server.py --engine strata --config m27.json --host 127.0.0.1 --port 8095
+```
+
+Stop the server before running
+`python terminal/strata.py engine calibrate --profile m27.json --rollback-result m27-result.json --exclusive`.
+Keep the report, application record and profile together. Recheck the
+result on your own conversations. Short tuning prompts can miss different
+experts from a long role-play history.
+
+## Controls
+
+The option names below belong to `python terminal/strata.py minimax-m2`.
+With `launch` use the corresponding launch flags or `--set name=value` for
+engine options. Run `minimax-m2 --help` for accepted values. Without
+`--plan` or `--print-config` this command serves on loopback in the
+foreground until you stop it.
+
+| Goal | Settings |
+| --- | --- |
+| Keep all experts in VRAM | `--tier A` requires full residency. `--decode-graph` can then run the routed experts without reading the IDs back at every layer. |
+| Use system memory | `--tier B` keeps the cold weights in pinned RAM. Allow for buffers, KV, the OS and other programs. `--ram-budget-mib` caps model RAM in the planner. |
+| Allow file reads | `--tier auto` or `--tier C` can leave cold experts in the model files. `--host-expert-mib` limits pinned expert storage. `--file-prefetch K` uses router lookahead. Small random reads on a network drive can be slow. |
+| Share VRAM | `--vram-mib` caps each card. `--vram-reserve-mib` leaves extra room. `--vram-elastic` can release and restore cache segments between requests using `/v1/vram` on cards with CUDA virtual memory support. |
+| Use several GPUs | Contiguous layer ranges are balanced by size. `--prefill-pipe auto` schedules prompt chunks. A single decode token visits the cards in sequence. To use the last card as a helper, try `--peer-device 1` with two cards. `--expert-cache-device1 auto` and the other numbered options assign helper caches by position in the list. |
+| Control prefill | `--prefill-batch 1024` is the default chunk limit. `--prefill-batch auto:4096` can borrow expert slots for a larger prompt and then return them. |
+| Compute some misses on CPU | The Terminal leaves this off unless requested. `--cpu-experts auto --pcie-frac auto` uses Strata's pool planner and measured transfer rates. `--cpu-prefill 1` also admits one-row prompt experts. `--pool-cores`, `--host-core`, `--pool-affinity` and `--aux-cpus` control thread placement. |
+| Control the split | `--pcie-frac 0` sends eligible misses to CPU. `1` streams them to the GPU. The intermediate values budget bytes per layer. Experts stay whole. `--cpu-expert-kib` caps the size of one CPU job. |
+| Learn a cache order | `--expert-profile-save FILE` records usage. `--expert-profile FILE` loads a matching profile. `--fixed-expert-cache` stops exchanges. `--adapt-every`, `--adapt-swaps` and `--adapt-decay` adjust the policy. |
+| Save KV space | `--kv q8_0` is the default. Alternatives are `f16`, `k8v4` and `q4_0`. `--kv-resident TOKENS` streams whole KV layers from RAM. Each concurrent slot needs its own KV. |
+| Switch conversations | `--conversation-cache-mib N` parks histories in RAM. `--slot-save-path DIR` enables disk save and restore through `/slots/0` with one active slot. Use a private directory. |
+| Serve more requests | `--parallel 2` through `8` enables concurrent decode. The server supports streaming, cancellation, tools, logit bias and log probabilities. |
+| Copy repeated text | `--suffix-draft 4 --lookup-max-t 6` proposes continuations from token history. The model verifies them. Gains depend on repetition. |
+| Sample on the GPU | `--gpu-sampler` uses Strata's CUDA sampling chain with a top-k limit of 64. Its random sequence can differ from CPU sampling. |
+
+## Limits and interpretation
+
+This is a Linux CUDA shape engine for text. It shares Strata's cache,
+worker pool, native kernels, server, Terminal and tuning infrastructure.
+The MiniMax forward pass handles attention, routing and groups of different
+expert widths. Some fused paths are specific to SM75. There is no tensor
+parallelism, image input, MTP head or external draft model in this port.
+
+`--skip-tau`, `--turbo-ssd` and route tail skipping can omit expert work
+and change the answer. They are off by default. Even with no skipping,
+CPU and GPU kernels can round differently. Cache movement and the length
+of a reused prompt prefix can then affect greedy output. To compare
+implementations, hold the prefix, weights, cache placement and tokens fixed.
+
+With `--log FILE`, `decode_misses` includes CPU jobs, `decode_cpu` counts
+CPU jobs and `decode_bytes` counts streamed weights. A cache hit rate counts
+routed experts. It does not account for differences in their sizes.
+The last sampled token has no KV until it is fed back to the engine.
+
+## Check the build
+
+```sh
+python -m pytest -q terminal/serve/test_minimax_m2.py \
+  terminal/tests/terminal/test_minimax_launch.py terminal/tests/tuning/test_minimax.py
 cmake --build engine/build/m27 --target src/minimax_m2/all -j 4
 ctest --test-dir engine/build/m27 -R '^mm2_' --output-on-failure
 ```
 
-The dense projection test is optional. Configure with
-`-DSTRATA_M2_TEST_GGUF=/path/to/first-shard.gguf` for the complete
-UD-Q4_K_M shard set. Other tests use synthetic data.
+Set `-DSTRATA_M2_TEST_GGUF=/path/to/first-shard.gguf` when configuring CMake
+to compare the dense projections with a real checkpoint. Most other tests
+use generated inputs. Some need two CUDA devices. The separate
+`strata-minimax-m2-probe` target provides offline replay and slot checks.

@@ -485,7 +485,8 @@ def plan_arms(ctx: Context, *, mode: str = "quick", history_bad: set[str] | None
                 skip(f"not a {ctx.backend} setting")
                 continue
             if arm.deep_only and mode != "thorough":
-                skip("only tried in the thorough tune (it was measured as flat)")
+                skip("only tried in the thorough tune" if ctx.family == "minimax-m2" else
+                     "only tried in the thorough tune (it was measured as flat)")
                 continue
             if ctx.goal not in arm.goals and ctx.use not in arm.goals:
                 skip("does not serve what you asked for")
