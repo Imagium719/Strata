@@ -60,7 +60,7 @@ export function CustomLocalModel({ onBack, initialPath = '', miniMaxOnly = false
             const result = await api.post<Preview & { cancelled?: boolean }>('/api/native/local/preview', { path });
             if (!result.cancelled) {
                 setChecked(result);
-                if (result.preview.file_kind === 'm2rp')
+                if (result.preview.candidate_selection?.family === 'minimax-m2')
                     setMiniMax(initialMiniMax(native?.hardware?.gpus, result.preview.context));
                 setTyped(result.path);
                 setLabel(suggestedDisplayName(result.preview.candidate_selection?.suggested_label, result.path));
@@ -82,7 +82,7 @@ export function CustomLocalModel({ onBack, initialPath = '', miniMaxOnly = false
         try {
             if (isMiniMax) {
                 const result = await nativeAction<NativeJob>('operations', { kind: 'install', args: {
-                    family: selection.family, model: selection.model, gguf_dir: checked.preview.model_dir, minimax, loadAfter: true,
+                    family: selection.family, model: selection.model, gguf_dir: checked.preview.setup_path ?? checked.preview.model_dir, minimax, loadAfter: true,
                 } });
                 setJobId(result.id);
                 return;
@@ -103,9 +103,9 @@ export function CustomLocalModel({ onBack, initialPath = '', miniMaxOnly = false
     return <Screen plainHeader title={tr("Models")} actions={<Btn onClick={onBack}>{tr("Back")}</Btn>}>
   <div className="native-model-layout">
    <div className="stack stack--lg">
-    <section className="st-card native-choice"><h2 className="h3">{miniMaxOnly || isMiniMax ? tr("Use a local MiniMax M2.7 bundle (.m2rp)") : tr("Use local model files (.strata or .gguf)…")}</h2>
-     <p className="small muted">{miniMaxOnly || isMiniMax ? tr("Choose a folder with model.json and the .m2rp weights. Strata reads the bundle in place. Build the Linux CUDA engine before loading.") : tr("Already have a supported model on this computer, such as a compatible fine-tune or quantization? Choose the folder that holds its files, or one of its .strata or .gguf files. Strata checks them, prepares the model and loads it. Nothing is copied or downloaded, and your files are never changed.")}</p>
-     <label className="input-field"><span>{miniMaxOnly || isMiniMax ? tr("Bundle folder or .m2rp file") : tr("Model folder or a .strata, .gguf or .m2rp file")}</span><input className="st-input" value={typed} placeholder={tr("Full path to the folder or the file")} spellCheck={false} onChange={e => setTyped(e.target.value)} {...ime.events} onKeyDown={e => { if (ime.owns(e)) return; if (e.key === 'Enter' && typed.trim()) void check(typed); }}/></label>
+    <section className="st-card native-choice"><h2 className="h3">{miniMaxOnly || isMiniMax ? tr("Use a local MiniMax M2.7 model (.gguf or .m2rp)") : tr("Use local model files (.strata or .gguf)…")}</h2>
+     <p className="small muted">{miniMaxOnly || isMiniMax ? tr("Choose a UD-Q4_K_M GGUF or a folder with model.json and .m2rp weights. Strata reads the files in place. Build the Linux CUDA engine before loading.") : tr("Already have a supported model on this computer, such as a compatible fine-tune or quantization? Choose the folder that holds its files, or one of its .strata or .gguf files. Strata checks them, prepares the model and loads it. Nothing is copied or downloaded, and your files are never changed.")}</p>
+     <label className="input-field"><span>{miniMaxOnly || isMiniMax ? tr("Model folder, .gguf or .m2rp file") : tr("Model folder or a .strata, .gguf or .m2rp file")}</span><input className="st-input" value={typed} placeholder={tr("Full path to the folder or the file")} spellCheck={false} onChange={e => setTyped(e.target.value)} {...ime.events} onKeyDown={e => { if (ime.owns(e)) return; if (e.key === 'Enter' && typed.trim()) void check(typed); }}/></label>
      <div className="native-settings-actions"><Btn icon="folder" disabled={pending || !!active} onClick={() => void check('')}>{tr("Choose folder")}</Btn><Btn disabled={pending || !typed.trim() || !!active} onClick={() => void check(typed)}>{tr(pending && !jobId ? 'Checking…' : 'Check files')}</Btn></div>
     </section>
     {tr(checked ? <section className="st-card native-choice">{tr(usable ? <>
@@ -142,7 +142,7 @@ export function NativeLocalModel({ onBack }: { onBack: () => void }) {
     return <Screen plainHeader title={tr("Models")} actions={<Btn onClick={onBack}>{tr("Back")}</Btn>}>
   <div className="native-model-layout">
    <div className="stack stack--lg">
-    <Btn variant="ghost" onClick={() => { setMiniMaxOnly(true); setCustom(''); }}>{tr("Use a local MiniMax M2.7 bundle (.m2rp)")}</Btn>
+    <Btn variant="ghost" onClick={() => { setMiniMaxOnly(true); setCustom(''); }}>{tr("Use a local MiniMax M2.7 model (.gguf or .m2rp)")}</Btn>
     <UseModelFiles onBack={onBack} onCustom={setCustom} initialPath={initial}/>
    </div>
    <aside className="stack stack--lg"><section className="st-card"><h2 className="h4">{tr("This computer")}</h2><p>{tr(native?.hardware?.ram_gb || '—')}{tr(" GB RAM")}</p>{tr(native?.hardware?.gpus.length ? native.hardware.gpus.map(g => <p className="small" key={g.index}>{tr(g.name)} · {tr(g.vram_gb)}{tr(" GB")}</p>) : null)}</section></aside>

@@ -11,12 +11,12 @@ def _workers(value):
 
 
 def add_parser(sp):
-    p = sp.add_parser("minimax-m2", help="plan or serve a local MiniMax M2.7 RP bundle (Linux CUDA)")
+    p = sp.add_parser("minimax-m2", help="plan or serve a local MiniMax M2.7 GGUF or RP bundle (Linux CUDA)")
     add_options(p)
 
 
 def add_options(p):
-    p.add_argument("--model-path", type=Path, required=True, help="directory containing model.json and the .m2rp file")
+    p.add_argument("--model-path", type=Path, required=True, help="local GGUF shard or directory containing a GGUF or .m2rp bundle")
     p.add_argument("--exe", type=Path, help="path to strata-minimax-m2 built with CMake")
     p.add_argument("--gpu", default="0", help="GPU numbers in PCI order, e.g. 0,1")
     p.add_argument("--context", type=int, help="total context in tokens (default from bundle)")
@@ -35,7 +35,7 @@ def add_options(p):
                        help=f"use GPU at position {index} in --gpu for helper experts")
     p.add_argument("--expert-cache-remote-placement", choices=("stripe", "layer"), default="stripe")
     p.add_argument("--remote-expert-opt", action="store_true", help="reduce helper results before copying decode rows")
-    p.add_argument("--host-expert-mib", type=int, help="pinned expert budget, read colder weights from the RP file")
+    p.add_argument("--host-expert-mib", type=int, help="pinned expert budget, read colder weights from the model files")
     p.add_argument("--file-prefetch", type=int, metavar="K", help="use next-layer router lookahead for K experts")
     p.add_argument("--vram-mib", type=int, help="optional per-card VRAM cap")
     p.add_argument("--decode-graph", action="store_true",
@@ -70,18 +70,17 @@ def add_options(p):
     mode.add_argument("--print-config", action="store_true", help="write Strata server JSON to stdout without starting")
 
 
-def config(a, *, bundle=None):
+def config(a, *, bundle=None, preview=False):
     from serve import minimax_m2_kind as m2
-    if bundle is None:
-        root = a.model_path.resolve(strict=True)
-        info = json.loads((root / "model.json").read_text(encoding="utf-8"))
-    else:
-        root, info = bundle
+    from strata_control import minimax_bundle
+    pack = bundle or minimax_bundle.read(str(a.model_path))
+    root, info = pack.root, pack.info
+    pending = preview and pack.url
 
     def asset(name):
         if not isinstance(name, str) or not name or Path(name).name != name or name in (".", ".."):
             raise ValueError("expected a plain filename in model.json")
-        if bundle is not None:  # preview a remote bundle before downloading
+        if pending:  # preview a remote bundle before downloading
             return root / name
         path = (root / name).resolve(strict=True)
         if path.parent != root or not path.is_file():
@@ -89,11 +88,12 @@ def config(a, *, bundle=None):
         return path
 
     model = asset(info["model"])
-    order = asset(info["order"])
-    asset("tokenizer.json")
-    asset("chat_template.jinja")
-    if model.suffix != ".m2rp" or (bundle is None and model.stat().st_size != info["file_bytes"]):
-        raise ValueError("expected a complete .m2rp file matching model.json")
+    if not pack.shards:
+        order = asset(info["order"])
+        asset("tokenizer.json")
+        asset("chat_template.jinja")
+        if model.suffix != ".m2rp" or (not pending and model.stat().st_size != info["file_bytes"]):
+            raise ValueError("expected a complete .m2rp file matching model.json")
     exe = a.exe or Path(__file__).resolve().parents[2] / "engine/build/m27/src/minimax_m2" / m2.EXE
     gpu = [int(i) for i in a.gpu.split(",")]
     if not 1 <= len(gpu) <= 6 or min(gpu) < 0 or len(gpu) != len(set(gpu)):
@@ -101,9 +101,13 @@ def config(a, *, bundle=None):
     ctx = int(info["context"]) if a.context is None else a.context
     if not 256 <= ctx <= 65536 or not 1 <= a.prefill_batch <= 1024 or not 1 <= a.port <= 65535:
         raise ValueError("expected context 256..65536, prefill batch 1..1024 and port 1..65535")
-    args = ["--model", str(model), "--cache-order", str(order)]
+    args = ["--model", str(model)]
+    if not pack.shards:
+        args.extend(["--cache-order", str(order)])
     if not a.fixed_expert_cache:
-        args.extend(["--adaptive", "--rp-cache"])
+        args.append("--adaptive")
+        if not pack.shards:
+            args.append("--rp-cache")
     args.extend(["--balance-layers", "--kv8", "--split-decode", "--fast-attention", "--fast-experts",
                  "--fast-projections", "--context", str(ctx), "--prefill-batch", str(a.prefill_batch)])
     if a.kv not in ("q8_0", "int8"):
@@ -207,7 +211,7 @@ def config(a, *, bundle=None):
         args.append("--session-files")
     return {**({"slot_save_path": str(a.slot_save_path.resolve())} if a.slot_save_path else {}),
             **({"log": str(a.log.resolve())} if a.log else {}),
-            "arch": m2.ARCH, "backend": "cuda", "model_name": info["name"], "tokenizer": str(root),
+            "arch": m2.ARCH, "backend": "cuda", "model_name": info["name"], "tokenizer": str(pack.model_path),
             "exe": str(exe.resolve()), "args": args, "gpu": gpu, "gpu_order": "as_given",
             "env": {"STRATA_MM2_PREFILL": "1", "STRATA_MM2_GROUP_ROWS": "8"},
             "reasoning_effort": "none" if a.thinking == "off" else "high",

@@ -19,6 +19,7 @@ struct FileTier::Impl final : strata::core::ExpertSource {
     const int first;
     std::vector<Layer> layers;
     std::vector<strata::core::FileExpertSource::RoleRow> directory;
+    std::vector<std::string> files;
     size_t total = 0, peak = 0;
     uint8_t* buffer = nullptr;
     float* input = nullptr;
@@ -55,7 +56,7 @@ FileTier::FileTier(int first, int end) {
 }
 FileTier::~FileTier() = default;
 
-void FileTier::add(int layer, int id, const Triplet& offsets, const Triplet& bytes) {
+void FileTier::add(int layer, int id, const Triplet& offsets, const Triplet& bytes, const Shards& shards) {
     auto& p = *impl_;
     auto& l = p.layers.at(layer - p.first);
     auto& e = l.entries.at(id);
@@ -72,6 +73,7 @@ void FileTier::add(int layer, int id, const Triplet& offsets, const Triplet& byt
     l.bytes += e.bytes;
     p.peak = std::max(p.peak, l.bytes);
     p.directory.push_back(row);
+    p.files.insert(p.files.end(), shards.begin(), shards.end());
 }
 size_t FileTier::staging_bytes() const { return impl_->peak; }
 size_t FileTier::total_bytes() const { return impl_->total; }
@@ -81,7 +83,7 @@ void FileTier::open(const std::string& path) {
     auto& p = *impl_;
     if (p.buffer) throw std::logic_error("file tier already open");
     std::string reason;
-    if (!p.source.open_sparse_gguf(path, p.directory, reason)) throw std::runtime_error(reason);
+    if (!p.source.open_sparse_gguf(path, p.directory, reason, p.files)) throw std::runtime_error(reason);
     checked(cudaMallocHost(&p.buffer, p.peak));
 }
 

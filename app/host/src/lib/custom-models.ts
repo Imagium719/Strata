@@ -40,7 +40,7 @@ export function customGroupOf(baseFamily: string | undefined | null): CustomGrou
 /** The file types each display group's engine reads as a custom build. HY-4 Flash has no GGUF loader. */
 export const CUSTOM_FILE_TYPES: Record<CustomGroup, readonly ('gguf' | 'strata' | 'm2rp')[]> = {
   'qwen3.8': ['gguf'], 'qwen3.6': ['gguf'], ornith: ['gguf'], 'hy4-flash': ['strata'], 'inkling-2-mini': ['strata', 'gguf'],
-  'qwen4-35b-a3b': ['gguf', 'strata'], 'ling-3.2-air': ['strata'], 'minimax-m2': ['m2rp'],
+  'qwen4-35b-a3b': ['gguf', 'strata'], 'ling-3.2-air': ['strata'], 'minimax-m2': ['m2rp', 'gguf'],
 };
 
 /** A name for the person to read: printable characters only, no path separators, one line, at most `max` characters. */

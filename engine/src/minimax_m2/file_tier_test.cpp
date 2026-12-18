@@ -61,6 +61,27 @@ int main() {
     strata::core::FileExpertSource source;
     strata::core::FileExpertSource::RoleRow bad{{{0, 16}, {10, 1}, {data.size()-2, 3}}};
     check(!source.open_sparse_gguf(path, {bad}, err));
+    // A split GGUF can put the gate and down projections in different shards.
+    auto sibling = std::tmpfile();
+    check(sibling);
+    const auto name = std::to_string(fileno(sibling));
+    std::reverse(data.begin(), data.end());
+    check(std::fwrite(data.data(), 1, data.size(), sibling) == data.size() && !std::fflush(sibling));
+    {
+        FileTier tier(3, 5);
+        tier.add(3, 1, {5, 412, 9872}, {128, 128, 256}, {name, "", name});
+        tier.open(path);
+        const int ids[Top] = {1,2,3,4,5,6,7,8};
+        check(tier.load(3, ids, 1).blobs == 1);
+        auto a = tier.staging(3, 1);
+        check(std::equal(a, a+128, data.data()+5));
+        check(std::equal(a+128, a+256, data.rbegin()+412));
+        check(std::equal(a+256, a+512, data.data()+9872));
+    }
+    bad[2] = {0, 100};
+    check(!source.open_sparse_gguf(path, {bad}, err, {name}));
+    check(!source.open_sparse_gguf(path, {bad}, err, {name, "../fd/"+name, ""}));
+    std::fclose(sibling);
     std::fclose(file);
     std::cout << "Sparse role reads, staging reuse, prefetch and promotion guards passed\n";
 }

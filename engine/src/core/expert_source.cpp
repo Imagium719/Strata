@@ -1841,8 +1841,17 @@ bool FileExpertSource::open_gguf(std::string& err) {
     return map_gguf_roles(rows, lay.gguf_file, err);
 }
 
-bool FileExpertSource::open_sparse_gguf(const std::string& path, const std::vector<RoleRow>& rows, std::string& err) {
+bool FileExpertSource::open_sparse_gguf(const std::string& path, const std::vector<RoleRow>& rows, std::string& err,
+                                         const std::vector<std::string>& filenames) {
     close();
+    if (!filenames.empty() && (filenames.size() % 3 || filenames.size() / 3 != rows.size() ||
+            std::any_of(filenames.begin(), filenames.end(), [](const std::string& name) {
+                return name == "." || name == ".." || name.find_first_of("/\\:") != std::string::npos ||
+                       name.find('\0') != std::string::npos;
+            }))) {
+        err = "FileExpertSource: expected three shard basenames per sparse expert";
+        return false;
+    }
     if (path.empty() || rows.empty() || rows.size() > (size_t) std::numeric_limits<int32_t>::max()) {
         err = "FileExpertSource: invalid sparse expert directory";
         return false;
@@ -1864,7 +1873,7 @@ bool FileExpertSource::open_sparse_gguf(const std::string& path, const std::vect
     gguf_ = path;
     n_layers_ = blobs_ = (int64_t) rows.size();
     n_expert_ = 1;
-    if (!map_gguf_roles(rows, {}, err)) { close(); return false; }
+    if (!map_gguf_roles(rows, filenames, err)) { close(); return false; }
     return true;
 }
 

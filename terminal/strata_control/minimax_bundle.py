@@ -37,7 +37,11 @@ def matches(path: str) -> bool:
     if path.endswith(".m2rp"):
         return True
     try:
-        f = local_folder(path) / "model.json"
+        from strata_control.minimax_gguf import select
+        root = local_folder(path)
+        f = root / "model.json"
+        if root.suffix == ".gguf" or (root.is_dir() and not f.exists()):
+            return bool(select(root))
         if f.is_file() and f.stat().st_size <= 1 << 20:
             obj = json.loads(f.read_bytes())
             return isinstance(obj, dict) and str(obj.get("model", "")).endswith(".m2rp")
@@ -79,6 +83,12 @@ class Bundle:
     root: Path
     info: dict
     url: str | None = None
+
+    shards: tuple[Path, ...] = ()
+
+    @property
+    def model_path(self) -> Path:
+        return self.shards[0] if self.shards else self.root
 
     @property
     def assets(self) -> dict[str, int]:
@@ -146,7 +156,7 @@ class Bundle:
 
 def read(path: str, data: Path | None = None) -> Bundle:
     if not path:
-        raise ValueError("MiniMax M2.7 needs --model-path with a bundle folder or a trusted HTTPS model.json URL")
+        raise ValueError("MiniMax M2.7 needs --model-path with a GGUF, a bundle folder or a trusted HTTPS model.json URL")
     remote = is_url(path)
     if remote:
         url = urllib.parse.urlsplit(path)
@@ -157,6 +167,12 @@ def read(path: str, data: Path | None = None) -> Bundle:
         root = Path(data).expanduser().resolve() / FAMILY / hashlib.sha256(raw).hexdigest()[:24]
     else:
         root = local_folder(path)
+        if root.suffix == ".gguf" or (root.is_dir() and not (root / "model.json").exists()):
+            from strata_control import minimax_gguf
+            parts = minimax_gguf.select(root)
+            if not parts:
+                raise ValueError("Choose a MiniMax M2.7 GGUF or an RP bundle containing model.json")
+            return Bundle(parts[0].parent, minimax_gguf.inspect(parts), shards=tuple(parts))
         if (root / "model.json").stat().st_size > 1 << 20:
             raise ValueError("Unexpectedly large MiniMax model.json")
         raw = (root / "model.json").read_bytes()

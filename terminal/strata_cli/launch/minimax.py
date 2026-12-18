@@ -30,7 +30,7 @@ def select(s, a) -> bool:
     s.family, s.model = bundles.FAMILY, bundles.MODEL
     s.custom_id = s.custom_label = None
     if not s.model_path:
-        raise ValueError("MiniMax M2.7 needs --model-path with a bundle folder or a trusted HTTPS model.json URL")
+        raise ValueError("MiniMax M2.7 needs --model-path with a GGUF, a bundle folder or a trusted HTTPS model.json URL")
     return True
 
 
@@ -43,7 +43,7 @@ def check(runner):
             data = Path(s.data_dir) if s.data_dir else runner.catalog.data_dir()
         pack = bundles.read(s.model_path, data)
         if not pack.url:
-            s.model_path = str(pack.root)
+            s.model_path = str(pack.model_path)
         s.context = pack.info["context"] if s.context is None else s.context
         s.parallel = 1 if s.parallel is None else s.parallel
         s.kv = s.kv or "int8"
@@ -90,7 +90,7 @@ def config(s, pack, *, preview=False):
     parser = _Options(add_help=False, allow_abbrev=False)
     minimax_m2_cmd.add_options(parser)
     devices, helpers = cards(s)
-    argv = [f"--model-path={pack.root}", "--gpu=" + ",".join(map(str, devices)), f"--context={s.context}",
+    argv = [f"--model-path={pack.model_path}", "--gpu=" + ",".join(map(str, devices)), f"--context={s.context}",
             f"--kv={'f16' if s.kv == 'fp16' else s.kv}", f"--port={s.port}", f"--thinking={s.thinking}",
             f"--parallel={s.parallel}"]
     if s.engine_path:
@@ -120,8 +120,7 @@ def config(s, pack, *, preview=False):
         else:
             argv.append(f"{flag}={value}")
     args = parser.parse_args(argv)
-    pending = (pack.root, pack.info) if preview and pack.url else None
-    cfg = minimax_m2_cmd.config(args, bundle=pending)
+    cfg = minimax_m2_cmd.config(args, bundle=pack, preview=preview)
     cfg["env"].update(env)
     if "--idle-unload" in options:
         value = options["--idle-unload"]
@@ -156,7 +155,7 @@ def prepare(runner):
 
 def download_plan(pack, s):
     gb = 0.0 if pack.ready() else pack.info["file_bytes"] / 1e9
-    text = f"About {gb:.2f} GB plus tokenizer and metadata to {pack.root}" if gb else "Use the local MiniMax M2.7 bundle."
+    text = f"About {gb:.2f} GB plus tokenizer and metadata to {pack.root}" if gb else "Use the local MiniMax M2.7 model files."
     missing = not Path(s.engine_path).is_file()
     if missing:
         text += " Build strata-minimax-m2 from this fork before starting."

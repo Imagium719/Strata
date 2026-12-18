@@ -47,5 +47,17 @@ test('a registered MiniMax bundle is its own text-only group even without the pu
   assert.equal(group.title, 'MiniMax M2.7');
   assert.equal(group.sizes[0].id, row.model);
   assert.equal(group.sizes[0].images, false);
-  assert.deepEqual(CUSTOM_FILE_TYPES[group.family], ['m2rp']);
+  assert.deepEqual(CUSTOM_FILE_TYPES[group.family], ['m2rp', 'gguf']);
+});
+
+test('a GGUF keeps its own embedded tokenizer and no calibration order', () => {
+  const shard = '/local/q4-00001-of-00004.gguf';
+  const config = {...base, tokenizer: shard, args: ['--model', shard, ...base.args.slice(4)]};
+  const {cfg} = miniMaxConfig(config, {cards: '2,3,1,0', context: 8192, hostMiB: 8192});
+  assert.deepEqual(cfg.args.slice(0, 2), ['--model', shard]);
+  assert.equal(cfg.tokenizer, shard);
+  assert.equal(isNativeStrata(cfg), true);
+  assert.equal(nativeStrataVisionShard(cfg), null);
+  assert(!cfg.args.includes('--cache-order'));
+  assert(!cfg.args.includes('--rp-cache'));
 });

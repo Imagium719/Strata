@@ -13,9 +13,9 @@ def inspect(path: str):
     """Check the data assets without running the engine or the bundle's code."""
     from strata_cli.launch import minimax, settings
     if not path or bundles.is_url(path) or not Path(path).is_absolute():
-        raise ValueError("Choose a local MiniMax M2.7 bundle folder or .m2rp file")
+        raise ValueError("Choose a local MiniMax M2.7 GGUF, bundle folder or .m2rp file")
     pack = bundles.read(path)
-    s = settings.LaunchSettings(family=bundles.FAMILY, model=bundles.MODEL, model_path=str(pack.root),
+    s = settings.LaunchSettings(family=bundles.FAMILY, model=bundles.MODEL, model_path=str(pack.model_path),
                                 gpus=[0], context=pack.info["context"], kv="int8", thinking="on", parallel=1)
     minimax.config(s, pack)
     return pack, s
@@ -27,8 +27,9 @@ def identifier(root: Path) -> str:
 
 def preview(path: str) -> dict:
     pack, s = inspect(path)
-    return {"model_dir": str(pack.root), "setup_path": str(pack.root), "file_kind": "m2rp",
-            "file_count": 5, "total_bytes": pack.info["file_bytes"], "context": s.context,
+    return {"model_dir": str(pack.root), "setup_path": str(pack.model_path),
+            "file_kind": "gguf" if pack.shards else "m2rp", "file_count": len(pack.shards) or 5,
+            "total_bytes": pack.info["file_bytes"], "context": s.context,
             "file_set_status": "plausible", "issues": [], "reads_pictures": False,
             "messages": [pack.info["name"]],
             "candidate_selection": {"family": s.family, "model": s.model, "family_title": "MiniMax M2.7"}}
@@ -39,7 +40,7 @@ def register(owner, path: str, *, confirm=False, gpu=None, gpus=None, context=No
     from strata_control import arg_layers, state_epoch
 
     pack, s = inspect(path)
-    tag = identifier(pack.root)
+    tag = identifier(pack.model_path)
     out = owner.root / f"strata-{tag}.json"
     if gpus == "all":
         gpus = None
@@ -70,7 +71,7 @@ def register(owner, path: str, *, confirm=False, gpu=None, gpus=None, context=No
         raise ValueError("Choose a regular file for the MiniMax configuration")
     if out.exists():
         old = owner.read_config(out)
-        if old.get("arch") != s.family or old.get("tokenizer") != str(pack.root):
+        if old.get("arch") != s.family or old.get("tokenizer") != str(pack.model_path):
             raise ValueError("The name of this MiniMax configuration is already in use")
         runner.carry_settings(cfg, old, base=cfg)
         for key in ("api_key", "port", "host", "slot_save_path"):

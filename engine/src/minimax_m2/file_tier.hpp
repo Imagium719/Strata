@@ -9,16 +9,17 @@
 
 namespace mm2 {
 
-// A per-stage adapter between the physical role spans in an RP pack and
+// A per-stage adapter between the physical role spans in one or more GGUF shards and
 // Strata's FileExpertSource. Only the largest layer needs pinned staging.
 class FileTier {
   public:
     using Triplet = std::array<uint64_t, 3>;
+    using Shards = std::array<std::string, 3>;
     struct Reads { size_t blobs = 0, bytes = 0; };
     FileTier(int first, int end);
     ~FileTier();
 
-    void add(int layer, int id, const Triplet& offsets, const Triplet& bytes);
+    void add(int layer, int id, const Triplet& offsets, const Triplet& bytes, const Shards& shards = {});
     size_t staging_bytes() const;
     size_t total_bytes() const;
     void open(const std::string& path);

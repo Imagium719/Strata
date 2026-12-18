@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import struct
 import sys
 import unittest
 from unittest import mock
@@ -70,6 +71,57 @@ class MiniMaxLaunch(unittest.TestCase):
             self.assertIn("f16", args)
             self.assertNotIn("--decode-graph", args)
             self.assertIn("--expert-cache-device1", args)
+
+    def test_split_gguf(self):
+        # Shard 1 can contain only metadata. Use synthetic directories with
+        # tiny placeholder tensors. The native planner checks the real shapes.
+        from strata_control import models
+
+        def string(value):
+            data = value.encode()
+            return struct.pack("<Q", len(data)) + data
+
+        def write(path, fields, tensors):
+            data = bytearray(struct.pack("<4sIQQ", b"GGUF", 3, len(tensors), len(fields)))
+            for key, value in fields.items():
+                data += string(key)
+                data += (struct.pack("<II", 4, value) if isinstance(value, int)
+                         else struct.pack("<I", 8) + string(value))
+            for offset, (name, dtype) in enumerate(tensors.items()):
+                data += string(name) + struct.pack("<IQIQ", 1, 32, dtype, offset * 32)
+            path.write_bytes(data + bytes((-len(data)) % 32 + 32*len(tensors)))
+
+        folder = self.root.parent / "raw"
+        folder.mkdir()
+        a, b = [folder / f"model-{i:05d}-of-00002.gguf" for i in (1, 2)]
+        tensors = {"token_embd.weight": 8, "output.weight": 14}
+        tensors.update({f"blk.{i}.attn_{role}.weight": 8
+                        for i in range(62) for role in ("q", "k", "v", "output")})
+        split = {"split.count": 2, "split.tensors.count": len(tensors)}
+        write(a, {**split, "split.no": 0, "general.architecture": bundles.FAMILY,
+                  "minimax-m2.block_count": 62, "minimax-m2.embedding_length": 3072,
+                  "minimax-m2.expert_count": 256, "minimax-m2.expert_used_count": 8,
+                  "tokenizer.ggml.pre": bundles.FAMILY, "tokenizer.chat_template": "template"}, {})
+        self.assertRaisesRegex(ValueError, "incomplete", bundles.read, str(a))
+        write(b, {**split, "split.no": 1}, tensors)
+        preview = models.plan_import(str(folder))
+        self.assertEqual((preview["file_kind"], preview["file_count"]), ("gguf", 2))
+        self.assertEqual(preview["total_bytes"], a.stat().st_size + b.stat().st_size)
+        self.assertEqual(preview["setup_path"], str(a.resolve()))
+        for path in (a, b, folder):
+            plan = self.cli("--plan", "--model-path", str(path), "--gpu", "0,1")["plan"]
+            args = plan["minimax_m2"]["args"]
+            self.assertEqual(args[:2], ["--model", str(a.resolve())])
+            self.assertEqual(plan["settings"]["model_path"], str(a.resolve()))
+            self.assertIn("--adaptive", args)
+            self.assertNotIn("--rp-cache", args)
+            self.assertNotIn("--cache-order", args)
+        write(b, {**split, "split.no": 0}, tensors)
+        self.assertRaisesRegex(ValueError, "split metadata", bundles.read, str(a))
+        write(b, {**split, "split.no": 1}, {**tensors, "output.weight": 10})
+        self.assertRaisesRegex(ValueError, "Q6_K", bundles.read, str(b))
+        write(folder / "other.gguf", {"general.architecture": bundles.FAMILY}, {})
+        self.assertRaisesRegex(ValueError, "Multiple MiniMax", bundles.read, str(folder))
 
     def test_errors(self):
         for options in [[], ["--model-path", str(self.root), "--parallel", "9"],

@@ -14,7 +14,9 @@ def is_m2(cfg):
 
 def is_engine(exe, args):
     return Path(str(exe)).name == EXE or (
-        len(args) >= 2 and args[0] == "--model" and str(args[1]).endswith(".m2rp"))
+        len(args) >= 2 and args[0] == "--model" and (
+            str(args[1]).endswith(".m2rp") or
+            (str(args[1]).endswith(".gguf") and "--balance-layers" in args and "--prefill-batch" in args)))
 
 
 def engine_args(cfg):
@@ -27,7 +29,21 @@ def engine_args(cfg):
 def tokenizer(root):
     """Use Strata's byte decoder, special-token escaping and incremental encoder."""
     import strata_tokenizer as st
-    data = json.loads((Path(root) / "tokenizer.json").read_text(encoding="utf-8"))
+    root = Path(root)
+    if root.suffix == ".gguf" and root.is_file():
+        from strata_control.minimax_gguf import header
+        md = header(root).metadata
+        template = md.get("tokenizer.chat_template")
+        if (md.get("tokenizer.ggml.pre") != ARCH or md.get("tokenizer.ggml.model") != "gpt2"
+                or md.get("tokenizer.ggml.eos_token_id") != EOS or not isinstance(template, str)
+                or "<minimax:tool_call>" not in template):
+            raise ValueError("expected a MiniMax M2.7 BPE and chat template in the first GGUF shard")
+        # GGUF pads this 200054-token vocabulary to 200064 embedding rows.
+        tok = _build(st, md["tokenizer.ggml.tokens"][:200054], md["tokenizer.ggml.merges"],
+                     md["tokenizer.ggml.token_type"][:200054], md.get("tokenizer.ggml.ignore_merges"))
+        tok.minimax_template = template
+        return tok
+    data = json.loads((root / "tokenizer.json").read_text(encoding="utf-8"))
     model = data["model"]
     parts = data["pre_tokenizer"]["pretokenizers"]
     if (model["type"] != "BPE" or parts[0]["pattern"]["Regex"] != st.O200K_PATTERN
@@ -40,11 +56,16 @@ def tokenizer(root):
     for item in data["added_tokens"]:
         i = item["id"]
         tokens[i], types[i] = item["content"], 3 if item["special"] else 4
-    if None in tokens or tokens[200019:200021] != ["]~b]", "[e~["] or tokens[200050:200052] != ["<think>", "</think>"]:
-        raise ValueError("unexpected MiniMax M2.7 vocabulary")
     merges = [m if isinstance(m, str) else " ".join(m) for m in model["merges"]]
+    return _build(st, tokens, merges, types, model.get("ignore_merges"))
+
+
+def _build(st, tokens, merges, types, ignore_merges):
+    if (len(types) != 200054 or len(tokens) != 200054 or None in tokens
+            or tokens[200019:200021] != ["]~b]", "[e~["] or tokens[200050:200052] != ["<think>", "</think>"]):
+        raise ValueError("unexpected MiniMax M2.7 vocabulary")
     tok = st.Tokenizer(tokens, merges, types, "o200k", {"eos": EOS}, normalizer="nfc")
-    tok.ignore_merges = bool(model.get("ignore_merges", False))
+    tok.ignore_merges = bool(ignore_merges)
     return tok
 
 

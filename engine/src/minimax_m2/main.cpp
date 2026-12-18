@@ -108,6 +108,7 @@ struct ExpertGroup {
     Byte* host = nullptr;
     std::vector<int> initial;
     FileTier::Triplet offsets{}, sizes{};
+    FileTier::Shards shards{};
     std::bitset<Experts> file;
 };
 
@@ -341,10 +342,9 @@ void Model::load(const std::string& path, bool plan) {
     count_experts = int(count_field->num());
     const uint64_t ne = count_experts;
     std::vector<std::string> suffixes{"_exps.weight"};
-    require(!session_config.files || mixed, "session files require a single M2 RP pack");
-    require(host_cap == size_t(-1) || (mixed && file.size() == 1 && !cache_order.empty() &&
-                !study && tensor_map.empty()), "file tier needs a single RP pack with --cache-order");
-    require(!cpu_workers || mixed, "CPU decode requires an M2 RP pack");
+    const bool place_cold = !study && tensor_map.empty() && (!mixed || !cache_order.empty());
+    require(host_cap == size_t(-1) || place_cold,
+            "file tier needs a MiniMax GGUF or an RP pack with --cache-order");
     if (mixed) {
         for (int j = 1; j <= BatchMoe::MaxGroups - 2; ++j) {
             auto suffix = "_m" + std::to_string(j) + "_exps.weight";
@@ -393,8 +393,7 @@ void Model::load(const std::string& path, bool plan) {
     int visible = 0;
     GPU(cudaGetDeviceCount(&visible));
     n_cards = helper_config.configure(visible);
-    require(n_cards == visible || (mixed && !cache_order.empty() && !study && tensor_map.empty()),
-            "helpers require an RP pack with --cache-order");
+    require(n_cards == visible || place_cold, "helpers need a MiniMax GGUF or an RP pack with --cache-order");
     // Retain the measured split on the original mixed-card host. Equal-size
     // cards can use balanced layer counts, including one card with all layers.
     if (n_cards != MaxCards)
@@ -467,6 +466,8 @@ void Model::load(const std::string& path, bool plan) {
                 for (const auto& key : {g, u, w}) {
                     const auto& t = dir.at(block(i, key));
                     group.offsets[role] = file.shard(t.shard).data_start() + t.info->offset;
+                    if (file.size() > 1)
+                        group.shards[role] = std::filesystem::path(file.shard(t.shard).path()).filename().string();
                     group.sizes[role++] = t.bytes / n;
                 }
                 require(group.sizes[0] == group.sizes[1] && layout.down_off == layout.up_off * 2 &&
@@ -502,6 +503,11 @@ void Model::load(const std::string& path, bool plan) {
         }
         require(!(order >> extra) && order.eof(), "unexpected cache priority entries");
         std::cerr << "Using calibrated expert placement for " << hash << "\n";
+    } else if (!mixed && (n_cards != visible || host_cap != size_t(-1))) {
+        // Standard GGUF has no RP calibration. Keep the original round-robin
+        // placement and use the same order to assign its overflow to tiers.
+        for (int e = 0; e < count_experts; ++e)
+            for (int i = 0; i < Layers; ++i) priority.emplace_back(i, e);
     }
     // Allow for the batched workspace already allocated in init.
     // A dedicated input-only worker allocates all its workspaces at startup.
@@ -667,7 +673,7 @@ void Model::load(const std::string& path, bool plan) {
                 if (!c.file) c.file = std::make_unique<FileTier>(cuts[d], cuts[d+1]);
                 auto offsets = g.offsets;
                 for (int j = 0; j < 3; ++j) offsets[j] += id * g.sizes[j];
-                c.file->add(i, e, offsets, g.sizes);
+                c.file->add(i, e, offsets, g.sizes, g.shards);
                 g.file.set(id);
                 break;
             }
@@ -897,7 +903,9 @@ void Model::load(const std::string& path, bool plan) {
     if (session_config.enabled()) {
         Sessions::Planes planes;
         for (int i = 0; i < Layers; ++i) planes[i] = layers[i].kv;
-        std::vector<strata::core::SessionModelFile> files{{"model", path}};
+        std::vector<strata::core::SessionModelFile> files{{"model", file.shard(0).path()}};
+        for (size_t i = 1; i < file.size(); ++i)
+            files.push_back({"shard" + std::to_string(i), file.shard(i).path()});
         if (!cache_order.empty()) files.push_back({"priority", cache_order});
         std::ostringstream settings;
         settings << MM2_BUILD_ARCH << ' ' << fast_attention << fast_projections << fast_experts << split_decode

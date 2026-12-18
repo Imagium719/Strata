@@ -1390,7 +1390,8 @@ class Strata:
                    if not p or not (self.engine_here(p, cfg) if str(p).startswith("component:") else Path(p).exists())]
         if cfg.get("arch") == "minimax-m2":
             root = Path(cfg.get("tokenizer") or ".")
-            required = [val("--model"), val("--cache-order"), root / "model.json", root / "tokenizer.json", root / "chat_template.jinja"]
+            required = [val("--model"), root] if root.suffix == ".gguf" else [
+                val("--model"), val("--cache-order"), root / "model.json", root / "tokenizer.json", root / "chat_template.jinja"]
             missing += [str(f) for f in required if not f or not Path(f).is_file()]
         # a model in parts is whole only with every part.  Not the file of --ple-gguf: Qwen4-35B-A3B's UD-IQ4_XS and UD-IQ3_XXS installs name Unsloth's shared PLE table
         # (...-UD-Q4_K_XL-00002-of-00002.gguf) there, and its "part 1" belongs to the Q4_K_XL quant that may never be installed

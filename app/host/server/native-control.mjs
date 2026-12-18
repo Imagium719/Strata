@@ -1632,7 +1632,9 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(typeof path!=='string'||!path.trim()||[...path].some(c=>c.charCodeAt(0)<32))throw new Error('Choose a folder.');
   path=path.trim();
   if(!packaged){
-   if(!/\.m2rp$/i.test(path)&&!existsSync(join(path,'model.json')))throw new Error('Choose a MiniMax .m2rp file or bundle folder. Other formats use the packaged app.');
+   if(!/\.(?:m2rp|gguf)$/i.test(path)&&!existsSync(join(path,'model.json'))&&
+      !(existsSync(path)&&statSync(path).isDirectory()&&readdirSync(path).some(f=>f.endsWith('.gguf'))))
+    throw new Error('Choose a MiniMax GGUF or .m2rp bundle. Other formats use the packaged app.');
    const result=await tool('strata_install',{family:MINIMAX_FAMILY,model:'m2.7',gguf_dir:path,confirm:false});
    if(!result?.preview)throw new Error(result?.summary||'Cannot read this MiniMax bundle.');
    return result.preview;

@@ -799,7 +799,9 @@ public:
     // and warm. This does not install a process-wide CPU expert layout.
     struct RoleSpan { uint64_t offset = 0, bytes = 0; };
     using RoleRow = std::array<RoleSpan, 3>;
-    bool open_sparse_gguf(const std::string& path, const std::vector<RoleRow>& rows, std::string& err);
+    bool // Optional filenames are relative shard basenames, row-major gate/up/down.
+    open_sparse_gguf(const std::string& path, const std::vector<RoleRow>& rows, std::string& err,
+                          const std::vector<std::string>& filenames = {});
     /// STRATA_NUMA_SPLIT: files the engine read at start outside this source (the pack's dense.bin, the MTP head),
     /// whose cached pages the placement's drop gives back too.  Set BEFORE `pin_cache_complement`.
     void set_extra_drop_files(std::vector<std::string> paths) { extra_drop_files_ = std::move(paths); }
