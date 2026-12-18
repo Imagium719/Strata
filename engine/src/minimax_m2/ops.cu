@@ -13,21 +13,6 @@ __global__ void add(float* x, const float* y) {
     x[i] += y[i];
 }
 
-__global__ void router_dot(const float* x, const float* matrix, float* logits) {
-    __shared__ float sums[Threads];
-    int j = threadIdx.x;
-    float dot = 0;
-    for (int i = j; i < Hidden; i += Threads)
-        dot += matrix[blockIdx.x * Hidden + i] * x[i];
-    sums[j] = dot;
-    __syncthreads();
-    for (int d = Threads / 2; d; d /= 2) {
-        if (j < d) sums[j] += sums[j + d];
-        __syncthreads();
-    }
-    if (j == 0) logits[blockIdx.x] = sums[0];
-}
-
 // Keep the ordinary launch's scalar arguments and reduction order unchanged.
 __device__ __forceinline__ int position_of(int pos) { return pos; }
 __device__ __forceinline__ int position_of(const int* pos) { return *pos; }
@@ -195,10 +180,6 @@ void attention(const float* q, const float* k, const float* v, half* cache, int 
 void residual(float* x, const float* y, cudaStream_t s, int rows) {
     add<<<rows * Hidden / Threads, Threads, 0, s>>>(x, y);
 }
-void gate(const float* x, const float* matrix, float* logits, cudaStream_t s) {
-    router_dot<<<Experts, Threads, 0, s>>>(x, matrix, logits);
-}
-
 namespace {
 __global__ void peer_gather(const float* parts, const int* idx, int count, float* dst, const float* weights) {
     const int col = blockIdx.x * blockDim.x + threadIdx.x;

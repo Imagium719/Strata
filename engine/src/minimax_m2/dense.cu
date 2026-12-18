@@ -8,41 +8,67 @@
 namespace mm2 {
 namespace {
 constexpr int Threads = 256;
-constexpr int GateRows = 4;
 
-// Keep the single-token gate's FP32 reduction order. Four tokens share each
-// router row, including the last partial group when the prompt has a tail.
+// Compute several router logits for each loaded weight and activation.
+// Each warp then reduces whole dot products. Combine the eight partials
+// at strides 128, 64 and 32 before the shuffle so the FP32 additions have
+// the same order as a binary reduction over the original 256 threads.
+template<int M, int N>
 __global__ void gate_rows(const float* x, const float* matrix, float* logits, int rows) {
-    __shared__ float sums[GateRows][Threads];
-    int j = threadIdx.x;
-    int first = blockIdx.y * GateRows;
-    float dot[GateRows] = {};
+    static_assert(Experts % M == 0);
+    constexpr int Warps = Threads / 32;
+    __shared__ float sums[N * M][Threads];
+    const int j = threadIdx.x, first = blockIdx.y * N, e0 = blockIdx.x * M;
+    float dot[N][M] = {};
+#pragma unroll
     for (int i = j; i < Hidden; i += Threads) {
-        float w = matrix[blockIdx.x * Hidden + i];
+        float w[M];
 #pragma unroll
-        for (int t = 0; t < GateRows; ++t)
-            if (first + t < rows) dot[t] += w * x[(first + t) * Hidden + i];
-    }
+        for (int e = 0; e < M; ++e) w[e] = matrix[(e0 + e) * Hidden + i];
 #pragma unroll
-    for (int t = 0; t < GateRows; ++t)
-        sums[t][j] = dot[t];
-    __syncthreads();
-    for (int d = Threads / 2; d; d /= 2) {
-        if (j < d) {
+        for (int t = 0; t < N; ++t) {
+            const float v = first + t < rows ? x[(first + t) * Hidden + i] : 0;
 #pragma unroll
-            for (int t = 0; t < GateRows; ++t)
-                sums[t][j] += sums[t][j + d];
+            for (int e = 0; e < M; ++e) dot[t][e] += w[e] * v;
         }
-        __syncthreads();
     }
-    if (j < GateRows && first + j < rows) logits[(first + j) * Experts + blockIdx.x] = sums[j][0];
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+#pragma unroll
+        for (int e = 0; e < M; ++e) sums[t * M + e][j] = dot[t][e];
+    }
+    __syncthreads();
+    const int lane = j % 32;
+#pragma unroll
+    for (int item = j / 32; item < M * N; item += Warps) {
+        float local[Warps];
+#pragma unroll
+        for (int i = 0; i < Warps; ++i) local[i] = sums[item][i * 32 + lane];
+#pragma unroll
+        for (int n = Warps / 2; n; n /= 2) {
+#pragma unroll
+            for (int i = 0; i < n; ++i) local[i] += local[i + n];
+        }
+        float v = local[0];
+#pragma unroll
+        for (int d = 16; d; d /= 2) v += __shfl_down_sync(0xffffffff, v, d);
+        if (!lane && first + item / M < rows)
+            logits[(first + item / M) * Experts + e0 + item % M] = v;
+    }
 }
 } // namespace
+
+void gate(const float* x, const float* matrix, float* logits, cudaStream_t s) {
+    gate_rows<1, 1><<<Experts, Threads, 0, s>>>(x, matrix, logits, 1);
+}
 
 void dense_gate(const float* x, const float* matrix, float* logits, int rows, cudaStream_t s) {
     if (rows == 1) return gate(x, matrix, logits, s);
     if (rows <= 0) throw std::invalid_argument("empty router batch");
-    gate_rows<<<dim3(Experts, (rows + GateRows - 1) / GateRows), Threads, 0, s>>>(x, matrix, logits, rows);
+    if (rows <= 4)
+        gate_rows<4, 4><<<Experts / 4, Threads, 0, s>>>(x, matrix, logits, rows);
+    else
+        gate_rows<4, 8><<<dim3(Experts / 4, (rows + 7) / 8), Threads, 0, s>>>(x, matrix, logits, rows);
     if (auto status = cudaGetLastError(); status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 }
 
