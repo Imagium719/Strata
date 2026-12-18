@@ -176,8 +176,8 @@ def config(a, *, bundle=None, preview=False):
             raise ValueError("--cpu-prefill requires --cpu-experts and a limit of 1..8 rows")
         args.extend(["--cpu-prefill", str(a.cpu_prefill)])
     if a.prefill_pipe is not None:
-        if a.prefill_pipe != "auto" and not 1 <= a.prefill_pipe <= 1048576:
-            raise ValueError("--prefill-pipe expects auto or 1..1048576")
+        if a.prefill_pipe != "auto" and not 0 <= a.prefill_pipe <= 1048576:
+            raise ValueError("--prefill-pipe expects auto or 0..1048576")
         args.extend(["--prefill-pipe", str(a.prefill_pipe)])
     helpers = {i: v for i in range(1, 6) if (v := getattr(a, f"expert_cache_device{i}")) is not None}
     if a.peer_device is not None:

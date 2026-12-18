@@ -1,4 +1,5 @@
 #pragma once
+#include "shape.hpp"
 #include "strata/core/pcie_share_rule.hpp"
 #include "strata/prefill/pipeline_chunk.hpp"
 #include <algorithm>
@@ -69,14 +70,37 @@ struct StageSchedule {
 // conservative per-stage throughput estimate. The allocation stays fixed.
 struct PromptSchedule {
     double cost = 0;
+    bool streaming = false, automatic = false;
     void include(size_t host_bytes, double link_gbps, int layers, int total_layers) {
         const double transfer = link_gbps > 0 ? host_bytes / (link_gbps * 1e9) : 0;
         const double estimate = 128.0 + transfer * 600.0 * total_layers / layers;
         cost = std::max(cost, std::min(estimate, 1048576.0));
+        automatic = true;
+        streaming |= host_bytes != 0;
     }
-    int batch(int tokens, int cap, int stages, int floor = 512) const {
+    int batch(int tokens, int cap, int stages) const {
+        if (!(cost > 0) || stages < 2 || tokens <= 0 || cap <= 0) return cap;
+        if (cost <= 1) {
+            // This adapter stages only the cold experts that were selected.
+            // Never add an extra weight pass just to even out a short tail.
+            const char* v = std::getenv("STRATA_PREFILL_STREAM_MIN");
+            const int64_t floor = v && *v ? std::max(0LL, std::atoll(v)) : MaxBatch;
+            return int(strata::prefill::pipeline_even_chunk(tokens, cap, floor));
+        }
+        const int64_t floor = strata::prefill::pipeline_floor(automatic && !streaming && stages == 4 ? 256 : 512);
         return int(strata::prefill::pipeline_chunk_for_cost(tokens, cap, stages, std::llround(cost), floor));
     }
 };
 
+// The calibrator can try several values without loading another model. Keep
+// the global stage estimates intact, including partially filled CPU samples.
+struct RequestSchedule {
+    double pipe = -1., pcie = -1.;
+    int percent(int usual) const {
+        return pcie < 0 ? usual : int(std::lround((1. - pcie) * 100));
+    }
+    PromptSchedule prompt(PromptSchedule usual) const {
+        return pipe < 0 ? usual : PromptSchedule{pipe};
+    }
+};
 } // namespace mm2

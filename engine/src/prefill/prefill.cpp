@@ -4095,11 +4095,7 @@ double pipe_value() {
 }
 // the smallest chunk the rule picks (STRATA_PREFILL_PIPE_FLOOR, on the 256-token grid, 256..4096; default 512)
 int64_t pipe_floor() {
-    static const int64_t f = [] {
-        const char* v = std::getenv("STRATA_PREFILL_PIPE_FLOOR");
-        const int64_t x = v != nullptr && v[0] != '\0' ? std::atoll(v) : 512;
-        return std::clamp<int64_t>((x + 255) / 256 * 256, 256, 4096);
-    }();
+    static const int64_t f = pipeline_floor();
     return f;
 }
 }  // namespace
@@ -4120,11 +4116,7 @@ int64_t Prefill::pipeline_chunk(int64_t n, int64_t cap, int stages, double ratio
         // `--prefill-pipe 1`: STRATA_PREFILL_EQUAL's rule (#693, generate.cpp equal_chunk) - today's chunk count, evened
         // out on the 256-token grid, only when today's last chunk streams every expert anyway (stream_all_min tokens or
         // more): evening a short tail out would add a full pass over the experts (two RTX 4090: 25% slower)
-        const int64_t k = (n + cap - 1) / cap;
-        const int64_t last = n - (k - 1) * cap;
-        if (k <= 1 || last < stream_all_min()) return cap;
-        const int64_t per = (n + k - 1) / k;
-        return std::min(cap, ((per + 255) / 256) * 256);
+        return pipeline_even_chunk(n, cap, stream_all_min());
     }
     return pipeline_chunk_for_cost(n, cap, stages, r, pipe_floor());
 }

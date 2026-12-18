@@ -202,6 +202,10 @@ class MiniMax(unittest.TestCase):
         params = {"logit_bias": {"12": -100}, "logprobs": True, "top_logprobs": 3,
                   "allowed_token_ids": [4, 5], "seed": 0}
         self.assertEqual(m2.sampling_keys(params), " seed=0 logprobs=3 allowed=4,5 logit_bias=12:-100")
+        self.assertEqual(m2.sampling_keys({"seed": 0, "strata_tune": {"pcie_frac": .4, "prefill_pipe": 192},
+                                           "strata_checkpoint": False}), " seed=0 pcie_frac=0.4 pipe=192.0 ckpt=0")
+        self.assertEqual(m2.sampling_keys({"seed": 0, "strata_tune": {"pcie_frac": True, "prefill_pipe": -1}}),
+                         " seed=0")
         m2.refuse(SimpleNamespace(minimax_m2_engine=True, info={"logit_bias": 1}), params)
 
     def test_prompt(self):

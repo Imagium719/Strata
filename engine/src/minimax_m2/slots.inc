@@ -7,7 +7,7 @@ struct DecodeSlots {
         Sampler sampler{};
         Clock::time_point since;
         int made = 0, limit = 0;
-        bool running = false;
+        bool running = false, checkpoint = true;
     };
     explicit DecodeSlots(int count) : slots(count), row(Vocab) {}
     std::vector<Slot> slots;
@@ -28,6 +28,7 @@ struct DecodeSlots {
         s.sampler = std::move(request.sampler);
         s.made = 1;
         s.limit = request.limit;
+        s.checkpoint = request.checkpoint;
         s.since = Clock::now();
         s.running = true;
         ++running;
@@ -37,6 +38,7 @@ struct DecodeSlots {
         auto& s = slots[id];
         const auto ms = std::chrono::duration<double, std::milli>(Clock::now()-s.since).count();
         s.running = false;
+        if (!s.checkpoint) s.history = {};
         --running;
         std::cout << "BDONE " << id << " " << s.made << " " << reason << " " << ms << std::endl;
     }

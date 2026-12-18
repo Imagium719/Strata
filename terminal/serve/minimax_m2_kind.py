@@ -85,6 +85,14 @@ def sampling_keys(sampling):
             keys.append(f"{wire}={v}")
     seed = sampling.get("seed")
     keys.append(f"seed={seed % 2**64 if type(seed) is int else secrets.randbits(63)}")
+    tune = sampling.get("strata_tune")
+    if isinstance(tune, dict):
+        for name, wire, limit in (("pcie_frac", "pcie_frac", 1), ("prefill_pipe", "pipe", 262144)):
+            v = tune.get(name)
+            if type(v) in (int, float) and 0 <= v <= limit:
+                keys.append(f"{wire}={float(v)!r}")
+    if sampling.get("strata_checkpoint") is False:
+        keys.append("ckpt=0")
     from serve import logit_bias
     from serve.server_parts.core import allowed_ids, top_logprobs
     k = top_logprobs(sampling)

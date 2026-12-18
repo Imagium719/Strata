@@ -5,6 +5,8 @@ static_assert(Sampler::TokenCount <= Vocab);
 struct ChatRequest {
     int limit = 0, cap = 0, reuse = 1;
     Sampler sampler{};
+    mm2::RequestSchedule tuning;
+    bool checkpoint = true;
     int logprobs = -1;
     std::vector<int> allowed;
     std::vector<int> ids;
@@ -32,7 +34,17 @@ struct ChatRequest {
                 else if (key == "penalty_present") v >> s.presence;
                 else if (key == "penalty_freq") v >> s.frequency;
                 else if (key == "seed") v >> seed;
-                else if (key == "slot_read") {
+                else if (key == "pipe") {
+                    v >> tuning.pipe;
+                    require(tuning.pipe >= 0 && tuning.pipe <= 262144, "invalid prefill pipe cost");
+                } else if (key == "pcie_frac") {
+                    v >> tuning.pcie;
+                    require(tuning.pcie >= 0 && tuning.pcie <= 1, "invalid PCIe fraction");
+                } else if (key == "ckpt") {
+                    require(v.str() == "0", "invalid ckpt");
+                    checkpoint = false;
+                    continue;
+                } else if (key == "slot_read") {
                     require(v.str() == "1", "invalid slot_read");
                     continue;
                 } else if (key == "logprobs") {
@@ -119,6 +131,10 @@ void chat_loop(Model& model, bool serve) {
             std::cout << "ERR " << ex.what() << std::endl;
             continue;
         }
+        // A batch has only one PCIe schedule. Per-request CPU shares are
+        // confined to non-batched calls. The prompt cost is per admission.
+        model.tuning = q.tuning;
+        if (admission) model.tuning.pcie = -1;
         const int slot = model.active_slot;
         auto& history = batch.slots[slot].history;
         auto& cached = history.ids;
@@ -227,7 +243,9 @@ void chat_loop(Model& model, bool serve) {
         }
         // The last emitted token has no KV until it has gone through forward().
         const bool continuing = admission && reason == "length" && made == 1 && made < q.limit;
+        model.tuning = {};
         if (continuing) batch.start(slot, q);
+        else if (!q.checkpoint) history = {};
         else cached.resize(q.reuse ? read+fed : 0);
         auto after = Clock::now();
         const double decode_ms = std::chrono::duration<double, std::milli>(after-middle).count();

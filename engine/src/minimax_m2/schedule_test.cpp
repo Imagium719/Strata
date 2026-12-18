@@ -25,7 +25,22 @@ int main() {
     PromptSchedule resident, partial;
     resident.include(0, 0, 16, 62);
     partial.include(10ull << 30, 10, 31, 62);
+    unsetenv("STRATA_PREFILL_PIPE_FLOOR");
+    assert(resident.batch(1024, 1024, 4) == 256);
+    assert(resident.batch(409, 1024, 4) == 256);
+    assert(resident.batch(5092, 1024, 4) == 512);
+    setenv("STRATA_PREFILL_PIPE_FLOOR", "369", 1);
     assert(resident.batch(1024, 1024, 4) == 512);
+    unsetenv("STRATA_PREFILL_PIPE_FLOOR");
+    RequestSchedule tuning;
+    assert(tuning.percent(45) == 45 && tuning.prompt(resident).batch(409, 1024, 4) == 256);
+    tuning = {0., .25};
+    assert(tuning.percent(45) == 75 && tuning.prompt(resident).batch(409, 1024, 4) == 1024);
+    setenv("STRATA_PREFILL_STREAM_MIN", "256", 1);
+    tuning.pipe = 1.;
+    assert(tuning.prompt(partial).batch(1500, 1024, 2) == 768);
+    assert(tuning.prompt(partial).batch(1033, 1024, 2) == 1024);
+    unsetenv("STRATA_PREFILL_STREAM_MIN");
     assert(partial.batch(1024, 1024, 2) == 1024);
     assert(resident.batch(4096, 1024, 1) == 1024);
     for (int n = 1; n <= 65536; n += 7) {

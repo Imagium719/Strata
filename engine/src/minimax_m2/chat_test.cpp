@@ -31,6 +31,8 @@ std::vector<int> parse_ids(const std::string& input, size_t) {
 struct Model {
     bool elastic = true, device_greedy = true;
     int picks = 0;
+    mm2::RequestSchedule tuning;
+    std::vector<mm2::RequestSchedule> schedules;
     int greedy(int token, int pos) {
         ++picks;
         std::vector<float> scores(Vocab);
@@ -64,6 +66,7 @@ struct Model {
         std::fill(scores->begin(), scores->end(), 0.f);
         if (prompt) {
             chunks.emplace_back(start, count);
+            schedules.push_back(tuning);
             (*scores)[5] = 3.f;
             (*scores)[6] = 2.f;
             progress(count);
@@ -113,6 +116,20 @@ int main() {
     if (wire.find("T 6\nLP ") == std::string::npos || wire.find(" 5:") == std::string::npos ||
         wire.find("T 7\nLP ") == std::string::npos || wire.find("ERR logit_bias") == std::string::npos) return 3;
     if (model.chunks != std::vector<std::pair<int, int>>{{0, 3}, {2, 1}, {1, 1}}) return 2;
+
+    fixture::Model tuned;
+    std::istringstream probes("GEN 1 pipe=192 pcie_frac=0.25 ckpt=0 1,2,3\n"
+                              "GEN 1 1,2,3\nGEN 1 pipe=-1 1\nGEN 1 pcie_frac=1.5 2\nQUIT\n");
+    std::ostringstream probe_wire;
+    input = std::cin.rdbuf(probes.rdbuf());
+    output = std::cout.rdbuf(probe_wire.rdbuf());
+    fixture::chat_loop(tuned, true);
+    std::cin.rdbuf(input);
+    std::cout.rdbuf(output);
+    if (tuned.schedules.size() != 2 || tuned.schedules[0].pipe != 192 || tuned.schedules[0].pcie != .25 ||
+        tuned.schedules[1].pipe != -1 || tuned.schedules[1].pcie != -1 ||
+        probe_wire.str().find("ERR invalid prefill pipe cost") == std::string::npos ||
+        probe_wire.str().find("ERR invalid PCIe fraction") == std::string::npos) return 14;
 
     fixture::Model speculative;
     speculative.suffix = 3;

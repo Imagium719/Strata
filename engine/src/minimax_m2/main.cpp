@@ -261,6 +261,7 @@ struct Model {
     bool auto_workers = false, auto_cpu = false;
     double pcie_fraction = -1;
     PromptSchedule pipeline;
+    RequestSchedule tuning;
     bool auto_pipe = false;
     size_t cpu_limit = 0;
     std::unique_ptr<CpuExperts> cpu_experts;
@@ -1066,10 +1067,11 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, Outpu
     const int short_limit = short_decode_limit(mode, split_decode);
     const bool tiled = pos >= short_limit;
     CpuExperts* cpu = nullptr;
-    if (c.schedule.cpu_percent && !req && !window) {
+    const int cpu_share = tuning.percent(c.schedule.cpu_percent);
+    if (cpu_share && !req && !window) {
         if (prompt) cpu = c.prompt_cpu.get();
         else if (rows == 1) cpu = cpu_experts.get();
-        if (cpu) cpu->set_percent(c.schedule.cpu_percent);
+        if (cpu) cpu->set_percent(cpu_share);
     }
     for (int i = first; i < last; i++) {
         Layer& l = layers[i];
@@ -1240,7 +1242,7 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, Outpu
     }
     if (cpu) {
         auto reading = cpu->take_sample();
-        if (!prompt && c.schedule.refine(reading))
+        if (!prompt && tuning.pcie < 0 && c.schedule.refine(reading))
             std::cerr << "schedule gpu=" << d << " link_gbps=" << c.schedule.link_gbps
                       << " pool_gbps=" << c.schedule.pool_gbps << " cpu_pct=" << c.schedule.cpu_percent
                       << " update=" << c.schedule.updates << "\n";
@@ -1308,9 +1310,10 @@ void Model::decode(const DecodeRows& group, std::vector<float>& scores) {
 // the preceding chunk has left it. Only the final row needs vocabulary logits.
 void Model::forward(const int* ids, int length, int start, int batch, std::vector<float>* scores, bool prompt,
                     StudyRequest* req, const std::function<void(int)>& progress) {
-    if (pipeline.cost && prompt && !req && n_cards > 1) {
-        batch = pipeline.batch(length, batch, n_cards);
-        std::cerr << "pipeline prompt=" << length << " chunk=" << batch << " ratio=" << pipeline.cost << "\n";
+    const auto schedule = tuning.prompt(pipeline);
+    if (schedule.cost && prompt && !req && n_cards > 1) {
+        batch = schedule.batch(length, batch, n_cards);
+        std::cerr << "pipeline prompt=" << length << " chunk=" << batch << " ratio=" << schedule.cost << "\n";
     }
     std::vector<float> bridge(size_t(length) * Hidden);
     if (length > stride) {
@@ -1588,7 +1591,7 @@ int main(int argc, char** argv) try {
         } else if (arg == "--prefill-pipe") {
             auto ratio = std::string(value());
             model.auto_pipe = ratio == "auto";
-            if (!model.auto_pipe) model.pipeline.cost = number(ratio, 1, 1048576);
+            if (!model.auto_pipe) model.pipeline.cost = number(ratio, 0, 1048576);
         } else if (arg == "--cpu-expert-pct") {
             model.cpu_percent = number(value(), 1, 100);
         } else if (arg == "--cpu-expert-kib") {

@@ -121,6 +121,11 @@ def config(s, pack, *, preview=False):
                 raise ValueError(f"{flag} expects an integer from 0 to {limit}")
             env[flag] = str(value)
             continue
+        if flag in ("STRATA_PREFILL_PIPE_FLOOR", "STRATA_PREFILL_STREAM_MIN"):
+            if not str(value).isdigit() or not 0 <= int(value) <= 1048576:
+                raise ValueError(f"{flag} needs a nonnegative token count up to 1048576")
+            env[flag] = str(value)
+            continue
         if flag.startswith("STRATA_MM2_"):
             env[flag] = value
             continue
