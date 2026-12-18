@@ -32,27 +32,32 @@ class MiniMaxDialect:
     def __init__(self):
         self.state = "text"
         self.buf = ""
+        self.opener = OPEN
 
     def feed(self, delta, final=False):
         self.buf += delta
         out = []
         while self.buf:
             if self.state in ("text", "value"):
-                tag = OPEN if self.state == "text" else "</parameter>"
-                i = self.buf.find(tag)
-                if i < 0:
+                # M2 may start with the short wrapper and end with the
+                # special MiniMax token in the very same tool call.
+                tags = (OPEN, "<tool_call>") if self.state == "text" else ("</parameter>",)
+                found = [(i, tag) for tag in tags if (i := self.buf.find(tag)) >= 0]
+                if not found:
                     # Leave only a possible partial delimiter across calls.
                     cut = len(self.buf)
                     if not final:
-                        mark = self.buf.rfind("<", max(0, cut - len(tag)))
-                        if mark >= 0 and tag.startswith(self.buf[mark:]):
+                        mark = self.buf.rfind("<", max(0, cut - len(tags[0])))
+                        if mark >= 0 and any(tag.startswith(self.buf[mark:]) for tag in tags):
                             cut = mark
                     out.append(self.buf[:cut])
                     self.buf = self.buf[cut:]
                     break
+                i, tag = min(found)
                 out.append(self.buf[:i])
                 self.buf = self.buf[i+len(tag):]
                 if self.state == "text":
+                    self.opener = tag
                     self.state = "wrapper"
                 else:
                     out.append("\n</parameter>\n")
@@ -60,8 +65,9 @@ class MiniMaxDialect:
                 continue
             self.buf = self.buf.lstrip()
             wrapper = self.state == "wrapper"
-            end = CLOSE if wrapper else "</invoke>"
-            if self.buf.startswith(end):
+            ends = (CLOSE, "</tool_call>") if wrapper else ("</invoke>",)
+            end = next((s for s in ends if self.buf.startswith(s)), None)
+            if end:
                 self.buf = self.buf[len(end):]
                 self.state = "text" if wrapper else "wrapper"
                 if not wrapper:
@@ -81,6 +87,6 @@ class MiniMaxDialect:
                 break
             # A malformed or truncated name is not a tool. Preserve its text.
             if wrapper and self.buf:
-                out.append(OPEN)
+                out.append(self.opener)
             self.state = "text"
         return "".join(out)

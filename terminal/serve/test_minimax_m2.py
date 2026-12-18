@@ -104,6 +104,18 @@ class MiniMax(unittest.TestCase):
             self.assertEqual("".join(e.text for e in events if e.kind == "content").strip(), "Checking.")
             self.assertEqual("".join(e.text for e in events if e.kind == "reasoning").strip(), "notes")
 
+    def test_mixed_tool_tags(self):
+        tool = {"name": "weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}
+        for opener in ("<tool_call>", "<minimax:tool_call>"):
+            for end in ("</minimax:tool_call>", "</tool_call>"):
+                answer = (opener + '\n<invoke name="weather">\n<parameter name="city">上海</parameter>\n'
+                          '</invoke>\n' + end)
+                parser = server.parser_for_template(minimax_dialect.OPEN)(
+                    thinking=False, tools=[tool], declared_only=True, stream_tools=True)
+                events = [e for ch in answer for e in parser.feed(ch)] + parser.finish("stop")
+                self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [{"city": "上海"}])
+                self.assertFalse("".join(e.text for e in events if e.kind == "content").strip())
+
     def test_sampling_extensions(self):
         params = {"logit_bias": {"12": -100}, "logprobs": True, "top_logprobs": 3,
                   "allowed_token_ids": [4, 5], "seed": 0}
