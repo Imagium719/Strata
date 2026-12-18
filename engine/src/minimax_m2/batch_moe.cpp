@@ -167,6 +167,8 @@ BatchMoe::Stats BatchMoe::run_groups(std::span<const Range> ranges, const float*
     // Limit CPU bytes per layer. A single miss stays on the GPU when the
     // share is below 100%. Multiple misses can overlap compute and upload.
     size_t cpu_left = size_t(-1);
+    const bool by_rank = cpu && rows == 1 && !cpu->prompt_limit() && minimum_upload();
+    unsigned allowed = 0;
     // For prefill, charge each distinct weight once. A frequently used
     // expert stays on the GPU even if it fits the CPU byte allowance.
     int ranks[Experts][Top];
@@ -179,6 +181,14 @@ BatchMoe::Stats BatchMoe::run_groups(std::span<const Range> ranges, const float*
         int seen[Experts]{};
         for (int i = 0; i < rows * Top; ++i)
             if (count[ids[i]] && count[ids[i]] <= Top) ranks[ids[i]][seen[ids[i]]++] = i;
+        if (by_rank) {
+            unsigned mask = 0;
+            for (int g = 0; g < N; ++g)
+                for (int id = 0; id < ranges[g].count; ++id)
+                    if (!ranges[g].device[id] && count[id+offsets[g]]) mask |= 1u << ranks[id+offsets[g]][0];
+            allowed = cpu_ranks(mask, cpu->percent());
+            cpu_left = total;
+        }
     }
     for (int g = 0; g < N; ++g) {
         const auto& [layout, device, host, size] = ranges[g];
@@ -195,7 +205,8 @@ BatchMoe::Stats BatchMoe::run_groups(std::span<const Range> ranges, const float*
                 if (!source && part && part->fetched) source = part->fetched[global];
                 if (!source) throw std::runtime_error("batch MoE: missing expert blob");
                 stats.misses += count[global];
-                if (cpu && layout.bytes <= cpu_left && count[global] <= std::max(1, cpu->prompt_limit()) &&
+                if (cpu && (!by_rank || (allowed & (1u << ranks[global][0]))) &&
+                    layout.bytes <= cpu_left && count[global] <= std::max(1, cpu->prompt_limit()) &&
                     cpu->accept_group(layout, source, {ranks[global], size_t(count[global])})) {
                     cpu_left -= layout.bytes;
                     cursor[global] = -1;

@@ -121,6 +121,11 @@ def config(s, pack, *, preview=False):
                 raise ValueError(f"{flag} expects an integer from 0 to {limit}")
             env[flag] = str(value)
             continue
+        if flag == "STRATA_PCIE_MIN1":
+            if str(value) not in ("0", "1"):
+                raise ValueError("STRATA_PCIE_MIN1 expects 0 or 1")
+            env[flag] = str(value)
+            continue
         if flag in ("STRATA_PREFILL_PIPE_FLOOR", "STRATA_PREFILL_STREAM_MIN"):
             if not str(value).isdigit() or not 0 <= int(value) <= 1048576:
                 raise ValueError(f"{flag} needs a nonnegative token count up to 1048576")

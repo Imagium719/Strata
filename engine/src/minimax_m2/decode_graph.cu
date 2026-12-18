@@ -190,10 +190,17 @@ struct DecodeGraph::Impl {
             });
         }
         size_t budget = cpu ? bytes * cpu->percent() / 100 : 0;
+        unsigned allowed = ~0u;
+        if (cpu && minimum_upload()) {
+            unsigned mask = 0;
+            for (int j = 0; j < count; ++j) mask |= 1u << cold[j].rank;
+            allowed = cpu_ranks(mask, cpu->percent());
+            budget = bytes;
+        }
         for (int j = 0; j < count; ++j) {
             const auto m = cold[j];
             const auto& layout = ranges[m.group].layout;
-            if (cpu && layout.bytes <= budget && cpu->accept(layout, m.source, m.rank)) {
+            if (cpu && (allowed & (1u << m.rank)) && layout.bytes <= budget && cpu->accept(layout, m.source, m.rank)) {
                 budget -= layout.bytes;
                 ++stats.cpu;
                 continue;

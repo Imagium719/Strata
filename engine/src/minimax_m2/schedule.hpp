@@ -9,6 +9,29 @@
 
 namespace mm2 {
 
+// Optional Strata dispatch for decode. The default MiniMax policy counts
+// bytes. STRATA_PCIE_MIN1 uses expert_source.cpp's routing order and
+// fixed-point count instead, reserving one upload for two or more misses.
+inline bool minimum_upload() {
+    static const bool enabled = [] {
+        const auto* v = std::getenv("STRATA_PCIE_MIN1");
+        return v && std::atoi(v) != 0;
+    }();
+    return enabled;
+}
+
+inline unsigned cpu_ranks(unsigned cold, int percent) {
+    if (percent >= 100) return cold;
+    if (percent <= 0) return 0;
+    int n = 0;
+    for (unsigned m = cold; m; m &= m - 1) ++n;
+    int gpu = (n * ((256 * (100 - percent) + 50) / 100)) >> 8;
+    if (n >= 2 && !gpu) gpu = 1;
+    unsigned pci = cold;
+    for (int i = 0; i < n - gpu; ++i) pci &= pci - 1;
+    return cold & ~pci;
+}
+
 // One accumulator per contiguous layer range. PcieAuto in generate.cpp uses
 // a fixed blob size. Here a job may have a different width and quantization
 // from the next one, so measure the bytes actually evaluated by the pool.

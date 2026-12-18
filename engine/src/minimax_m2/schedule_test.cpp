@@ -6,6 +6,17 @@ using namespace mm2;
 int main() {
     for (auto key : {"STRATA_PCIE_FAST_LINK", "STRATA_PCIE_SHARE_MAX", "STRATA_PCIE_K_RULE", "STRATA_PCIE_AUTO_SPLIT"})
         unsetenv(key);
+    for (int percent = 0; percent <= 100; ++percent) {
+        for (unsigned mask = 0; mask < (1u << Top); ++mask) {
+            const int n = __builtin_popcount(mask);
+            const int share = int(std::lround(256. * (100 - percent) / 100.));
+            const int pci = std::max((n * share) >> 8, int(n >= 2 && percent < 100));
+            const unsigned hosts = cpu_ranks(mask, percent);
+            assert((hosts & ~mask) == 0 && __builtin_popcount(hosts) == n - pci);
+            for (unsigned i = 1; i <= mask; i <<= 1)
+                if (hosts & i) assert((mask & (i - 1)) == (hosts & (i - 1)));
+        }
+    }
     StageSchedule a, b;
     a.start(10, 2);
     b.start(20, 2);
