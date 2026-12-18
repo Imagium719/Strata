@@ -76,6 +76,7 @@ int main() {
     while (bank.mapped()) {
         const auto parked = bank.parked_bytes(), cost = bank.shrink_cost();
         bank.release_segment();
+        assert(bank.full_bytes() == bytes);
         assert(bank.parked_bytes() == parked+cost);
         if (bank.slots() && bank.slots() < 12) promote(16);
         verify();

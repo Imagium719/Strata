@@ -96,6 +96,30 @@ BatchMoe::Stats BatchMoe::run_split(const Range& low, const Range& high, const f
     return run_groups(ranges, x, ids, weights, output, rows, stream);
 }
 
+std::bitset<Experts> BatchMoe::tail_misses(std::span<const Range> ranges,
+                                           const int* ids, int rows, int rank) {
+    std::bitset<Experts> omit;
+    if (rank < 1 || rank >= Top) return omit;
+    for (int t = 0; t < rows; ++t)
+        for (int k = rank; k < Top; ++k) {
+            const int id = ids[t*Top+k];
+            int local = id;
+            if (id < 0 || id >= Experts) throw std::out_of_range("invalid tail expert ID");
+            for (const auto& r : ranges) {
+                if (local < r.count) {
+                    if (!r.device[local]) omit.set(id);
+                    break;
+                }
+                local -= r.count;
+            }
+        }
+    // When any earlier position needs this expert, pay for it once and
+    // keep all its rows, including the tail of the verification window.
+    for (int t = 0; t < rows; ++t)
+        for (int k = 0; k < rank; ++k) omit.reset(ids[t*Top+k]);
+    return omit;
+}
+
 BatchMoe::Stats BatchMoe::run_groups(std::span<const Range> ranges, const float* x, const int* ids,
                                      const float* weights, float* output, int rows, cudaStream_t stream, CpuExperts* cpu,
                                      const Partition* part) {
@@ -115,7 +139,12 @@ BatchMoe::Stats BatchMoe::run_groups(std::span<const Range> ranges, const float*
     Stats stats;
     for (int i = 0; i < rows * Top; ++i) {
         if (ids[i] < 0 || ids[i] >= length) throw std::out_of_range("batch MoE: invalid expert ID");
-        if (part && part->skip(ids[i])) {
+        if (part && part->dropped[ids[i]]) {
+            checked(cudaMemsetAsync(parts_ + i*Hidden, 0, Hidden*sizeof(float), stream));
+            cursor[ids[i]] = -1;
+            ++stats.skipped;
+            ++stats.misses;
+        } else if (part && part->skip(ids[i])) {
             cursor[ids[i]] = -1;
             ++stats.peer;
         } else ++count[ids[i]];
@@ -237,10 +266,10 @@ BatchMoe::Stats BatchMoe::run_groups(std::span<const Range> ranges, const float*
             cpu_->data[groups+k] = task.length;
         }
     }
-    if (entries + int(stats.cpu + stats.peer) != rows * Top) throw std::logic_error("batch MoE: incomplete entry plan");
+    if (entries + int(stats.cpu + stats.peer + stats.skipped) != rows * Top) throw std::logic_error("batch MoE: incomplete entry plan");
     const int indices = groups + jobs*(transfers+1);
     for (int i = 0; i < rows * Top; ++i) {
-        if ((stats.cpu || stats.peer) && cursor[ids[i]] < 0) continue;
+        if ((stats.cpu || stats.peer || stats.skipped) && cursor[ids[i]] < 0) continue;
         int p = cursor[ids[i]]++;
         cpu_->data[indices+p] = i;
         cpu_->data[indices+entries+p] = i / Top;

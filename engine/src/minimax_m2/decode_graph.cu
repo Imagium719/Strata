@@ -139,9 +139,8 @@ struct DecodeGraph::Impl {
         classify<<<1, 32, 0, stream>>>(plan, b.ids, groups, int(ranges.size()));
         for (size_t g = 0; g < ranges.size(); ++g) {
             const auto& r = ranges[g];
-            // A replacement never changes the number of slots in a group.
-            if (std::none_of(r.device.begin(), r.device.begin()+r.count, [](auto ptr){ return ptr != nullptr; }))
-                continue;
+            // Capture even empty groups. An elastic cache may restore their
+            // slots later and the graph reads the dynamic count on each step.
             auto& hit = plan->hits[g];
             K::native_expert_grouped(r.layout, hit.weights, b.indices, &hit.count, hit.rank, b.tokens,
                                      Top, Top, b.quant, b.scratch, b.parts, stream, 2);
@@ -162,6 +161,11 @@ struct DecodeGraph::Impl {
             const int id = host->ids[rank];
             if (id < 0 || id >= groups.end[ranges.size()-1]) throw std::runtime_error("invalid decode expert");
             if (host->resident[id].weights) continue;
+            if (part && part->dropped[id]) {
+                checked(cudaMemsetAsync(b.parts + rank*Hidden, 0, Hidden*sizeof(float), stream));
+                ++stats.skipped;
+                continue;
+            }
             if (part && part->skip(id)) { ++stats.peer; continue; }
             int g = 0;
             while (id >= groups.end[g]) ++g;
@@ -170,7 +174,7 @@ struct DecodeGraph::Impl {
             cold[count++] = {rank, g, src};
             bytes += ranges[g].layout.bytes;
         }
-        stats.misses = count;
+        stats.misses = count + stats.skipped;
         if (cpu) {
             // Match BatchMoe's budget and priority even if router ranks are shuffled.
             std::sort(cold, cold + count, [&](const Miss& a, const Miss& b) {

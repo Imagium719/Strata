@@ -154,6 +154,11 @@ void test_experts(cudaStream_t stream, int pct, int gate = 16, int down = 16, in
                 for (int j = 0; j < N; ++j)
                     device[g][j] = (fixed || (j+iteration)%N < Top) ? resident+(host[g][j]-pinned) : nullptr;
             if (iteration == 0) {
+                // The tail of one token can be the next token's first choice.
+                int picks[2*Top] = {0,1,2,3,4,5,9,10, 9,2,3,4,5,6,7,N+9};
+                auto tail = BatchMoe::tail_misses(ranges, picks, 2, 6);
+                assert(tail.count() == 2 && tail[10] && tail[N+9]);
+                assert(!BatchMoe::tail_misses(ranges, picks, 2, Top).any());
                 bool refused = false;
                 try {
                     graph.run_resident(3, false, ranges, stream, [] {}, [] {});
@@ -177,7 +182,12 @@ void test_experts(cudaStream_t stream, int pct, int gate = 16, int down = 16, in
                 cpu->stage_input(x, stream);
                 check(cudaStreamSynchronize(stream));
             }
-            auto ref = ordinary.run_groups(ranges, x, chosen.data(), weights, out, 1, stream, fixed ? nullptr : cpu.get());
+            BatchMoe::Partition partition;
+            if (iteration%2 && !fixed) partition.dropped = BatchMoe::tail_misses(ranges, chosen.data(), 1, 5);
+            auto* select = partition.dropped.any() ? &partition : nullptr;
+            auto ref = ordinary.run_groups(ranges, x, chosen.data(), weights, out, 1, stream,
+                                           fixed ? nullptr : cpu.get(), select);
+            assert(ref.skipped == partition.dropped.count());
             check(cudaStreamSynchronize(stream));
             check(cudaMemcpy(a.data(), out, sizeof(a), cudaMemcpyDeviceToHost));
             check(cudaMemset(parts, 0xff, Top*Hidden*sizeof(float)));
@@ -190,7 +200,8 @@ void test_experts(cudaStream_t stream, int pct, int gate = 16, int down = 16, in
             if (fixed) {
                 graph.run_resident(3, iteration % 2, ranges, stream, project, [&] { ++finishes; });
             } else {
-                got = graph.run(3, false, ranges, actual.data(), stream, cpu.get(), project);
+                got = graph.run(3, false, ranges, actual.data(), stream, cpu.get(), project, {}, select);
+                assert(got.skipped == ref.skipped);
             }
             check(cudaStreamSynchronize(stream));
             check(cudaMemcpy(b.data(), out, sizeof(b), cudaMemcpyDeviceToHost));
@@ -198,6 +209,14 @@ void test_experts(cudaStream_t stream, int pct, int gate = 16, int down = 16, in
             assert(ref.misses == got.misses && ref.bytes == got.bytes && ref.cpu == got.cpu && ref.uploads == got.uploads);
             assert(std::all_of(a.begin(), a.end(), [](float v){ return std::isfinite(v); }));
             assert(!std::memcmp(a.data(), b.data(), sizeof(a)));
+            if (select && !cpu) {
+                for (int k = 0; k < Top; ++k) if (partition.dropped[chosen[k]]) w[k] = 0;
+                check(cudaMemcpy(weights, w.data(), sizeof(w), cudaMemcpyHostToDevice));
+                ordinary.run_groups(ranges, x, chosen.data(), weights, out, 1, stream);
+                check(cudaStreamSynchronize(stream));
+                check(cudaMemcpy(b.data(), out, sizeof(b), cudaMemcpyDeviceToHost));
+                assert(!std::memcmp(a.data(), b.data(), sizeof(a)));
+            }
         }
     }
     assert(captures == 1 && fixed_captures == 2 && finishes == 2);

@@ -108,6 +108,12 @@ def config(s, pack, *, preview=False):
                 "--exe", "--plan", "--print-config", "--log"}
     env = {}
     for flag, value in options.items():
+        if flag in ("STRATA_ROUTE_TAIL_SKIP", "STRATA_TAIL_SKIP_MAX_CACHED"):
+            limit = 9 if flag == "STRATA_ROUTE_TAIL_SKIP" else 100
+            if not str(value).isascii() or not str(value).isdigit() or not 0 <= int(value) <= limit:
+                raise ValueError(f"{flag} expects an integer from 0 to {limit}")
+            env[flag] = str(value)
+            continue
         if flag.startswith("STRATA_MM2_"):
             env[flag] = value
             continue

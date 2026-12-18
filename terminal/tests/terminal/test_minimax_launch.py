@@ -72,6 +72,14 @@ class MiniMaxLaunch(unittest.TestCase):
             self.assertNotIn("--decode-graph", args)
             self.assertIn("--expert-cache-device1", args)
 
+    def test_opt_in_route_tail(self):
+        base = ["--plan", "--model-path", str(self.root)]
+        env = self.cli(*base)["plan"]["minimax_m2"]["env"]
+        self.assertNotIn("STRATA_ROUTE_TAIL_SKIP", env)
+        env = self.cli(*base, "--set", "STRATA_ROUTE_TAIL_SKIP=7")["plan"]["minimax_m2"]["env"]
+        self.assertEqual(env["STRATA_ROUTE_TAIL_SKIP"], "7")
+        self.cli(*base, "--set", "STRATA_ROUTE_TAIL_SKIP=11", ok=False)
+
     def test_memory_budget(self):
         for tier in ("auto", "A", "B", "C"):
             plan = self.cli("--model-path", str(self.root), "--gpu", "1,0", "--plan", "--tier", tier,

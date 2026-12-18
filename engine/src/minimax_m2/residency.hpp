@@ -37,7 +37,8 @@ class Residency {
     void segment(size_t bytes) { cache_.set_segment_bytes(bytes); }
     bool segmented() const { return cache_.segmented(); }
     size_t mapped() const { return cache_.mapped_bytes(); }
-    size_t full_bytes() const { return cache_.full_bytes(); }
+    // The last VMM segment includes allocation-granularity padding.
+    size_t full_bytes() const { return released_.empty() ? mapped() : released_.front().mapped; }
     int slots() const { return int(cache_.slots()); }
     int full_slots() const { return int(cache_.full_slots()); }
     bool full(int layer) const;

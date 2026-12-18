@@ -116,7 +116,7 @@ void FileTier::stage_input(const float* norm, int rows, cudaStream_t stream) {
                                 cudaMemcpyDeviceToHost, stream));
 }
 
-FileTier::Reads FileTier::load(int layer, const int* ids, int rows) {
+FileTier::Reads FileTier::load(int layer, const int* ids, int rows, const std::bitset<Experts>& dropped) {
     auto& p = *impl_;
     if (!p.buffer || rows <= 0 || rows > MaxBatch) throw std::logic_error("invalid file tier request");
     const int local = layer - p.first;
@@ -133,13 +133,13 @@ FileTier::Reads FileTier::load(int layer, const int* ids, int rows) {
     uint8_t* dst[Experts];
     for (int id = 0; id < Experts; ++id) {
         const auto& e = l.entries[id];
-        if (e.row < 0 || !selected[id]) continue;
+        if (e.row < 0 || !selected[id] || dropped[id]) continue;
         physical[stats.blobs] = e.row;
         dst[stats.blobs++] = p.buffer + e.offset;
         stats.bytes += e.bytes;
     }
     if (stats.blobs && !p.source.copy_blobs(physical, zero, dst, stats.blobs))
-        throw std::runtime_error("reading a cold expert from the RP pack failed");
+        throw std::runtime_error("reading a cold expert from the model failed");
     return stats;
 }
 } // namespace mm2

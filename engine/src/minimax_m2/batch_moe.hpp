@@ -3,6 +3,7 @@
 #include "ops.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include <array>
+#include <bitset>
 #include <cstddef>
 #include <span>
 #include <functional>
@@ -16,7 +17,7 @@ struct BatchMoe {
         size_t misses = 0;  // token/expert pairs that use host weights
         size_t uploads = 0; // distinct host experts
         size_t bytes = 0;
-        size_t peer = 0;
+        size_t peer = 0, skipped = 0;
         size_t cpu = 0; // token/expert misses evaluated in host memory
     };
 
@@ -28,6 +29,7 @@ struct BatchMoe {
         const float* partial = nullptr;
         const unsigned char* const* fetched = nullptr;
         std::function<void(float*, cudaStream_t)> collect;
+        std::bitset<Experts> dropped;
         bool skip(int id) const { return owners && owners[id] != here; }
     };
 
@@ -56,6 +58,9 @@ struct BatchMoe {
         const Locations& host;
         int count;
     };
+    // Same zero-based rank convention as Strata's expert_pool_dispatch_multi.
+    static std::bitset<Experts> tail_misses(std::span<const Range> ranges,
+                                            const int* ids, int rows, int rank);
     Stats run_split(const Range& low, const Range& high, const float* x, const int* ids, const float* weights,
                     float* output, int rows, cudaStream_t stream);
     Stats run_groups(std::span<const Range> ranges, const float* x, const int* ids, const float* weights,

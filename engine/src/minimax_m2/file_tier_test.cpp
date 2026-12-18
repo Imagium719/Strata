@@ -37,6 +37,9 @@ int main() {
         const int ids[Top*2] = {1,2,3,4,5,6,7,8, 200,5,1,21,43,7,53,9};
         auto reads = tier.load(3, ids, 2);
         check(reads.bytes == 608 && reads.blobs == 2);
+        std::bitset<Experts> omit;
+        omit.set(200);
+        check(tier.load(3, ids, 2, omit).bytes == 512);
         auto equal = [&](const uint8_t* p, int at, int n) {
             return std::equal(p, p+n, data.data()+at);
         };

@@ -4,6 +4,7 @@
 #include "decode_graph.hpp"
 #include "decode_rows.hpp"
 #include "strata/core/serve_input.hpp"
+#include "strata/core/expert_source.hpp"
 #include "dense.hpp"
 #ifdef MM2_EXPERT_OFFSETS
 #include "expert_offsets.hpp"
@@ -129,9 +130,10 @@ struct Layer {
 // Count physical reads separately from cache lookups (a prompt may reuse a blob).
 struct Counters {
     size_t misses = 0, uploads = 0, bytes = 0, swaps = 0, exchange = 0, cpu = 0;
-    size_t file_blobs = 0, file_bytes = 0, peer = 0;
+    size_t file_blobs = 0, file_bytes = 0, peer = 0, skipped = 0;
     void merge(const Counters& v) {
         peer += v.peer;
+        skipped += v.skipped;
         file_blobs += v.file_blobs;
         file_bytes += v.file_bytes;
         misses += v.misses;
@@ -246,7 +248,7 @@ struct Model {
     bool auto_tier() const {
         return tier == "auto" || tier == "C" || (tier.empty() && ram_cap != size_t(-1));
     }
-    int file_prefetch = 0;
+    int file_prefetch = 0, tail_rank = 0;
     bool elastic = false;
     int segment_mib = 512, reserve_mib = 0;
     std::string vram(const std::string& line);
@@ -743,6 +745,18 @@ void Model::load(const std::string& path, bool plan) {
         }
         require(host == used && host <= host_cap, "invalid RAM/file split");
     }
+    if (tail_rank) {
+        int resident = 0, ceiling = 90;
+        for (int d = 0; d < n_cards; ++d) resident += cards[d].slots;
+        if (const char* v = std::getenv("STRATA_TAIL_SKIP_MAX_CACHED")) ceiling = std::clamp(std::atoi(v), 0, 100);
+        if (helpers || parallel > 1 || tail_rank >= Top || resident*100 >= ceiling * Layers * count_experts) {
+            tail_rank = 0;
+            std::cerr << "Route tail skip inactive for this placement, batch or rank\n";
+        } else {
+            std::cerr << "STRATA_ROUTE_TAIL_SKIP=" << tail_rank
+                      << " skips uncached decode experts at this rank or later. Answers may change.\n";
+        }
+    }
     std::cerr << "MiniMax tier " << (file_enabled ? "C" : host ? "B" : "A")
               << " host_experts=" << host << " host_kv=" << host_kv << " staging=" << file_buffers << "\n";
     const auto free_host = available(), minimum = host + file_buffers + host_kv + Readers * ReadSize + 4 * GiB;
@@ -1093,16 +1107,18 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
         int* selected = c.selected.data();
         BatchMoe::Stats stats;
         BatchMoe::Partition partition;
+        const bool skip_tail = tail_rank && !prompt && !req && !group;
         auto fetch_experts = [&] {
+            if (skip_tail) partition.dropped = BatchMoe::tail_misses(l.ranges, selected, rows, tail_rank);
             if (helpers) helpers->begin(partition, i, d, l.ranges, c.norm, c.weights, selected, rows, prompt);
             if (c.file) {
-                auto file = c.file->load(i, selected, rows);
+                auto file = c.file->load(i, selected, rows, partition.dropped);
                 c.stats.file_blobs += file.blobs;
                 c.stats.file_bytes += file.bytes;
             }
         };
         if (graph) {
-            if (c.file || helpers)
+            if (c.file || helpers || skip_tail)
                 stats = c.graph.run(i, tiled, l.ranges, selected, s, cpu, project, fetch_experts, &partition);
             else stats = c.graph.run(i, tiled, l.ranges, selected, s, cpu, project);
         } else {
@@ -1112,7 +1128,7 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
             if (routes || (req && req->wants_routes()))
                 GPU(cudaMemcpyAsync(c.gates.data(), c.weights, rows * Top * sizeof(float), cudaMemcpyDeviceToHost, s));
             GPU(cudaStreamSynchronize(s));
-            if (c.file || helpers) fetch_experts();
+            if (c.file || helpers || skip_tail) fetch_experts();
         }
         if (!group) plane.commit(mode, stride, base + pos, rows);
         if (count_experts < Experts)
@@ -1140,9 +1156,10 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
             }
         }
         const auto& layout = l.groups[0].layout;
-        if (graph || rows > 1 || l.groups.size() > 1 || cpu || helpers) {
+        if (graph || rows > 1 || l.groups.size() > 1 || cpu || helpers || skip_tail) {
             if (!graph) stats = c.moe.run_groups(l.ranges, c.norm, selected, c.weights, c.tmp, rows, s, cpu,
-                                                 helpers ? &partition : nullptr);
+                                                 (helpers || skip_tail) ? &partition : nullptr);
+            c.stats.skipped += stats.skipped;
             c.stats.peer += stats.peer;
             c.stats.cpu += stats.cpu;
             c.stats.misses += stats.misses;
@@ -1708,6 +1725,7 @@ int main(int argc, char** argv) try {
         require(!std::filesystem::exists(csv), "route stats file already exists");
         routes = std::make_unique<Routes>();
     }
+    if (chat || plan || replay_mode) model.tail_rank = strata::core::tail_skip_rank();
     model.load(argv[serve ? 3 : 1], plan);
     if (plan) return 0;
     if (model.cpu_workers && std::any_of(model.cards, model.cards+model.n_cards,

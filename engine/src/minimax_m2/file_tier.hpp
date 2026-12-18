@@ -2,6 +2,7 @@
 #include "shape.hpp"
 #include <cuda_runtime.h>
 #include <array>
+#include <bitset>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -26,7 +27,7 @@ class FileTier {
     uint8_t* staging(int layer, int id) const;
     void predict(int k, const std::vector<float*>& routers);
     void stage_input(const float* norm, int rows, cudaStream_t stream);
-    Reads load(int layer, const int* ids, int rows);
+    Reads load(int layer, const int* ids, int rows, const std::bitset<Experts>& dropped = {});
     size_t warmed() const;
 
   private:
