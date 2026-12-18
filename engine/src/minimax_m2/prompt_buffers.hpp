@@ -8,7 +8,7 @@ namespace mm2 {
 // A decode graph always points at the permanent, small set. The KV allocation,
 // attention split buffer, host routing tables and weight staging stay in place.
 struct PromptBuffers {
-    float *x{}, *norm{}, *q{}, *k{}, *v{}, *att{}, *tmp{}, *logits{}, *weights{}, *rotated_q{};
+    float *x{}, *norm{}, *qkv{}, *att{}, *tmp{}, *logits{}, *weights{}, *rotated_q{};
     int *positions{}, *ids{};
     unsigned char* quant{};
     std::span<float> prefill_work;
@@ -18,9 +18,7 @@ struct PromptBuffers {
         auto floats = [&](int elements) { return reinterpret_cast<float*>(allocate(elements * sizeof(float))); };
         x = floats(rows * Hidden);
         norm = floats(rows * Hidden);
-        q = floats(rows * Q);
-        k = floats(rows * KV);
-        v = floats(rows * KV);
+        qkv = floats(rows * (Q + 2 * KV));
         att = floats(rows * Q);
         tmp = floats(rows * Hidden);
         logits = floats(std::max(outputs * Vocab, rows * Experts));

@@ -818,8 +818,18 @@ void Model::load(const std::string& path, bool plan) {
             bank.open(cuts[d], plans[j], adaptive, rp_cache);
             require(!elastic || !bank.slots() || bank.segmented(), "--vram-elastic needs CUDA virtual memory support");
         }
+        // All three projections have the same input width and Q8_0 format.
+        // The ordinary shard reader can place them straight into one matrix.
+        for (int i = cuts[d]; i < cuts[d + 1]; ++i) {
+            auto& q = dir.at(block(i, "attn_q.weight"));
+            auto& k = dir.at(block(i, "attn_k.weight"));
+            auto& v = dir.at(block(i, "attn_v.weight"));
+            q.gpu = c.allocate<Byte>(q.bytes + k.bytes + v.bytes);
+            k.gpu = q.gpu + q.bytes;
+            v.gpu = k.gpu + k.bytes;
+        }
         for (auto& [name, t] : dir)
-            if (owner.at(name) == d && t.layer < 0) t.gpu = c.allocate<Byte>(t.bytes + t.pad);
+            if (owner.at(name) == d && t.layer < 0 && !t.gpu) t.gpu = c.allocate<Byte>(t.bytes + t.pad);
         // A capture-only long prefill can reuse the same allocation across layer groups.
         size_t layer_kv = parallel * kv_words(stride, mode);
         int count = cuts[d + 1] - cuts[d];
@@ -845,7 +855,7 @@ void Model::load(const std::string& path, bool plan) {
                                     c.stream));
             }
 #endif
-            for (auto s : {"attn_norm.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
+            for (auto s : {"attn_norm.weight", "attn_q.weight", "attn_output.weight",
                            "attn_q_norm.weight", "attn_k_norm.weight", "ffn_norm.weight", "ffn_gate_inp.weight",
                            "exp_probs_b.bias"})
                 l.weights[s] = dir.at(block(i, s)).gpu;
@@ -1141,17 +1151,16 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, Outpu
             if (fast_norm) rms_hidden(c.x, nullptr, l.f32("attn_norm.weight"), c.norm, rows, s);
             else rms(c.x, "attn_norm.weight", c.norm, Hidden);
             K::quantize_q8_1_rows(c.norm, rows, Hidden, c.quant, s);
-            dense_q8(l.weights.at("attn_q.weight"), c.quant, c.q, Hidden, Q, rows, s, use_fast_projections);
-            dense_q8(l.weights.at("attn_k.weight"), c.quant, c.k, Hidden, KV, rows, s, use_fast_projections);
-            dense_q8(l.weights.at("attn_v.weight"), c.quant, c.v, Hidden, KV, rows, s, use_fast_projections);
+            auto *q = c.qkv, *k = q + rows * Q, *v = k + rows * KV;
+            dense_qkv(l.weights.at("attn_q.weight"), c.quant, q, rows, s, use_fast_projections);
             // M2 normalizes the entire projection first, then rotates 64 channels per head.
             if (fast_norm)
-                rms_rotate(c.q, c.k, l.f32("attn_q_norm.weight"), l.f32("attn_k_norm.weight"), c.positions, rows, s);
+                rms_rotate(q, k, l.f32("attn_q_norm.weight"), l.f32("attn_k_norm.weight"), c.positions, rows, s);
             else {
-                rms(c.q, "attn_q_norm.weight", c.q, Q);
-                rms(c.k, "attn_k_norm.weight", c.k, KV);
-                rotate_heads(c.q, rows * Q / Head, rope, c.positions, s);
-                rotate_heads(c.k, rows * KV / Head, rope, c.positions + key_base, s);
+                rms(q, "attn_q_norm.weight", q, Q);
+                rms(k, "attn_k_norm.weight", k, KV);
+                rotate_heads(q, rows * Q / Head, rope, c.positions, s);
+                rotate_heads(k, rows * KV / Head, rope, c.positions + key_base, s);
             }
             static const bool grouped_gqa = [] {
                 const char* value = std::getenv("STRATA_MM2_GQA");
@@ -1163,15 +1172,15 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, Outpu
                     auto target = l.kv.slot(group->slot[t], stride, mode);
                     int cursor = group->position[t];
                     target.fetch(mode, stride, 0, cursor);
-                    attention(c.q + t*Q, c.k + t*KV, c.v + t*KV, target.device, cursor, c.att + t*Q, s,
+                    attention(q + t*Q, k + t*KV, v + t*KV, target.device, cursor, c.att + t*Q, s,
                               1, 0, stride, c.attention_scratch, {}, mode, false, split_decode, c.rotated_q);
                     target.commit(mode, stride, cursor, 1);
                 }
             } else if (graph)
-                decode_attention(c.q, c.k, c.v, kv, c.positions, c.att, s, stride, c.attention_scratch,
+                decode_attention(q, k, v, kv, c.positions, c.att, s, stride, c.attention_scratch,
                                  mode, short_limit, tiled, c.rotated_q);
             else
-                attention(c.q, c.k, c.v, kv, pos, c.att, s, rows, req ? req->base : 0, window ? window : stride,
+                attention(q, k, v, kv, pos, c.att, s, rows, req ? req->base : 0, window ? window : stride,
                           c.attention_scratch, grouped_gqa ? c.prefill_work : std::span<float>{},
                           mode, fast_attention, split_decode && !prompt, c.rotated_q);
             K::quantize_q8_1_rows(c.att, rows, Q, c.quant, s);

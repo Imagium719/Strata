@@ -47,6 +47,10 @@ int main(int argc, char** argv) try {
     auto x = device<float>(input.size()), y = device<float>(input.size()), ref = device<float>(input.size());
     auto q = device<unsigned char>(input.size() / 32 * 36);
     check(cudaMemcpy(x, input.data(), input.size() * 4, cudaMemcpyHostToDevice));
+    constexpr size_t q8stride = Hidden / 32 * 34;
+    constexpr int projected = Q + 2 * KV;
+    auto* stacked = device<unsigned char>(projected * q8stride);
+    size_t offset = 0;
     for (std::string name : {"attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate_inp"}) {
         const bool router = name == "ffn_gate_inp";
         size_t shard;
@@ -61,6 +65,10 @@ int main(int argc, char** argv) try {
         if (!f.pread_at(f.data_start() + t->offset, data.data(), data.size())) throw std::runtime_error("short read");
         auto w = device<float>(data.size() / 4);
         check(cudaMemcpy(w, data.data(), data.size(), cudaMemcpyHostToDevice));
+        if (!router && in == Hidden) {
+            check(cudaMemcpy(stacked + offset, data.data(), data.size(), cudaMemcpyHostToDevice));
+            offset += data.size();
+        }
         if (!router) K::quantize_q8_1_rows(x, MaxRows, in, q, s);
         auto single = [&](int rows) {
             for (int r = 0; r < rows; r++) {
@@ -120,6 +128,30 @@ int main(int argc, char** argv) try {
         }
         check(cudaFree(w));
     }
+    if (offset != projected * q8stride) throw std::runtime_error("incomplete QKV matrix");
+    K::quantize_q8_1_rows(x, MaxRows, Hidden, q, s);
+    for (int rows : {1, 2, 8, 17, 64, 65}) {
+        for (bool fast : {false, true}) {
+            dense_q8(stacked, q, ref, Hidden, Q, rows, s, fast);
+            dense_q8(stacked + Q * q8stride, q, ref + rows * Q, Hidden, KV, rows, s, fast);
+            dense_q8(stacked + (Q + KV) * q8stride, q, ref + rows * (Q + KV), Hidden, KV, rows, s, fast);
+            dense_qkv(stacked, q, y, rows, s, fast);
+            std::vector<float> expected(rows * projected), result(rows * projected);
+            check(cudaMemcpyAsync(expected.data(), ref, expected.size() * 4, cudaMemcpyDeviceToHost, s));
+            check(cudaMemcpyAsync(result.data(), y, result.size() * 4, cudaMemcpyDeviceToHost, s));
+            check(cudaStreamSynchronize(s));
+            if (result != expected) throw std::runtime_error("stacked QKV projection differs");
+        }
+    }
+    check(cudaFree(stacked));
+    check(cudaFree(x));
+    check(cudaFree(y));
+    check(cudaFree(ref));
+    check(cudaFree(q));
+    check(cudaEventDestroy(a));
+    check(cudaEventDestroy(b));
+    check(cudaEventDestroy(c));
+    check(cudaStreamDestroy(s));
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "dense test failed: %s\n", e.what());

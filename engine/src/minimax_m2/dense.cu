@@ -178,4 +178,19 @@ void dense_q8(const void* matrix, const void* x_q8_1, float* y, int n_in, int n_
             throw std::runtime_error("Q8_0 prefill requires Strata INT8 Tensor Core support");
     }
 }
+
+void dense_qkv(const void* matrix, const void* x, float* qkv, int rows, cudaStream_t s, bool fast) {
+    // A single token has the same output layout for one large MMVQ as for
+    // three small ones. Keep the separate row strides for batched attention.
+    if (rows == 1) {
+        dense_q8(matrix, x, qkv, Hidden, Q + 2 * KV, 1, s);
+        return;
+    }
+    constexpr int stride = Hidden / 32 * 34;
+    auto* k = static_cast<const unsigned char*>(matrix) + Q * stride;
+    auto* v = k + KV * stride;
+    dense_q8(matrix, x, qkv, Hidden, Q, rows, s, fast);
+    dense_q8(k, x, qkv + rows * Q, Hidden, KV, rows, s, fast);
+    dense_q8(v, x, qkv + rows * (Q + KV), Hidden, KV, rows, s, fast);
+}
 } // namespace mm2
