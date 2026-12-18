@@ -175,9 +175,10 @@ __device__ __forceinline__ void quantize(float value, Tile& tile, int t, int lan
 // exchange the hidden products so a complete 32-channel block is quantized
 // by one warp, including at the end of a partially occupied token tile.
 template<int Q, bool Gate, int N>
-__global__ void project(const unsigned long long* pointers, const int* offsets, const int* destinations,
-                        const Tile* __restrict__ x, Tile* __restrict__ next, float* __restrict__ out, int width,
-                        size_t down_offset) {
+__global__ void __launch_bounds__(128, Gate ? 3 : 6)
+project(const unsigned long long* pointers, const int* offsets, const int* destinations,
+        const Tile* __restrict__ x, Tile* __restrict__ next, float* __restrict__ out, int width,
+        size_t down_offset) {
     __shared__ U table[Q == 22 ? 2048 : 768];
     __shared__ float hidden[8*N][36];
     const int tid = threadIdx.x, warp = tid/32, lane = tid%32;
@@ -206,10 +207,14 @@ __global__ void project(const unsigned long long* pointers, const int* offsets, 
     const int cols = Gate ? 2 : 1;
     auto* weights = reinterpret_cast<const unsigned char*>(pointers[g]);
     if constexpr (!Gate) weights += down_offset;
+    // Let the compiler combine K-quant metadata loads within a whole
+    // 256-element block. The double gate projection needs more registers,
+    // so shorten its unrolled loop for a 64-token tile.
+    constexpr int Unroll = Gate && N == 8 ? 4 : 8;
     float sum[cols][N][2]{};
 #pragma unroll 1
     for (int k = 0; k < blocks; ++k) {
-#pragma unroll 2
+#pragma unroll Unroll
         for (int j = 0; j < 8; ++j) {
             // Reuse one weight unpacking across several eight-token fragments.
 #pragma unroll
@@ -304,6 +309,7 @@ bool expert_mma(const K::NativeExpertLayout& layout, const unsigned long long* p
     if (columns == 8) run.template operator()<1>();
     else if (columns == 16) run.template operator()<2>();
     else if (columns == 32) run.template operator()<4>();
+    else if (columns == 64) run.template operator()<8>();
     else return false;
     if (auto status = cudaGetLastError(); status != cudaSuccess)
         throw std::runtime_error(cudaGetErrorString(status));

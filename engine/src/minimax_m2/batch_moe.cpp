@@ -14,7 +14,8 @@ namespace {
 namespace K = strata::kernels;
 constexpr int Slots = Top / 2;
 constexpr int MaxWaves = 1 + (Experts + Slots - 1) / Slots;
-constexpr int MaxTasks = BatchMoe::MaxGroups * MaxWaves * 3;
+constexpr int Paths = 4; // native, then 16, 32 and 64-token MMA tiles
+constexpr int MaxTasks = BatchMoe::MaxGroups * MaxWaves * Paths;
 constexpr int SmallestTile = 8;
 constexpr int MaxTiles = Experts + Top * MaxBatch / SmallestTile;
 static_assert(Top % 2 == 0);
@@ -221,10 +222,10 @@ BatchMoe::Stats BatchMoe::run_groups(std::span<const Range> ranges, const float*
     // Each active expert uses one tile plus at most count/tile additional tiles.
     // Keep the arithmetic path independent of cache hits and the current transfer wave.
     // Short lists use the normal kernel. The remaining lists reuse one decode
-    // of the weight row across either two or four INT8 matrix fragments.
+    // of the weight row across two, four or eight INT8 matrix fragments.
     const bool mma = fast_experts_ && rows >= 128;
     static const int default_tile = group_rows();
-    const int jobs = mma ? N*3 : N;
+    const int jobs = mma ? N*Paths : N;
     const int capacity = std::min(rows*Top, length + rows*Top/(mma ? 8 : default_tile));
     const int first_ptr = MaxTiles - capacity;
     int groups = 0, entries = 0;
@@ -233,12 +234,19 @@ BatchMoe::Stats BatchMoe::run_groups(std::span<const Range> ranges, const float*
             const int g = job%N, path = job/N, k = jobs*w+job;
             const auto& format = ranges[g].layout;
             const bool supported = supports_expert_mma(format.gu_type, format.d_type);
-            const int tile = path == 2 ? 32 : path == 1 ? 16 : mma ? 8 : default_tile;
+            const int tile = mma ? (8 << path) : default_tile;
             auto& task = tasks[k];
             task = {groups, entries, 0};
             auto add = [&](int id, const unsigned char* ptr) {
                 int global = id + offsets[g];
-                int route = (mma && supported && count[global] >= 12) ? (count[global] > 16 ? 2 : 1) : 0;
+                const int n = count[global];
+                int route = 0;
+                if (mma && supported && n >= 12) {
+                    // IQ codebook lookups benefit most from wider tiles.
+                    // For Q4_K avoid padding an odd last group to 64.
+                    const bool wide = n > 32 && (format.gu_type != 12 || (n - 1) % 64 >= 32);
+                    route = wide ? 3 : n > 16 ? 2 : 1;
+                }
                 if (route != path) return;
                 cursor[global] = entries;
                 for (int t = 0; t < count[global]; t += tile) {
@@ -304,7 +312,7 @@ BatchMoe::Stats BatchMoe::run_groups(std::span<const Range> ranges, const float*
             auto* dest = gpu_->data+indices+e;
             auto* tok = dest+entries;
             if (path && expert_mma(layout, ptr, offsets, dest, tok, cpu_->groups[k], size, quant_,
-                                   scratch_, scratch_bytes_, parts_, stream, path == 2 ? 32 : 16)) continue;
+                                   scratch_, scratch_bytes_, parts_, stream, 8 << path)) continue;
             K::native_expert_grouped(layout, ptr, offsets, gpu_->groups+k, dest, tok, cpu_->groups[k], size,
                                      quant_, scratch_, parts_, stream);
         }

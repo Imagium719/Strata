@@ -179,7 +179,7 @@ struct Card {
         cudaDeviceProp prop{};
         GPU(cudaGetDeviceProperties(&prop, id));
         require(prop.major * 10 + prop.minor == MM2_BUILD_ARCH,
-                "wrong GPU for this build, rebuild with MM2_CUDA_ARCH=" +
+                "wrong GPU for this build, rebuild with -DCMAKE_CUDA_ARCHITECTURES=" +
                     std::to_string(prop.major * 10 + prop.minor));
         GPU(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         selected.resize(capacity * Top);

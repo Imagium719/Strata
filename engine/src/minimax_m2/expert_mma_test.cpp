@@ -143,7 +143,7 @@ int main(int argc, char** argv) {
     const int repeats = argc >= 3 ? std::atoi(argv[2]) : 3;
     const int columns = argc >= 4 ? std::atoi(argv[3]) : 8;
     if (n < 8 || n > 256 || n%8 || repeats < 1 ||
-        (columns != 8 && columns != 16 && columns != 32)) return 2;
+        (columns != 8 && columns != 16 && columns != 32 && columns != 64)) return 2;
     std::puts("gu,down,width,groups,entries,rms_relative,max_relative,reference_ms,mma_ms,speedup");
     for (int gu : {16, 18, 12, 22}) {
         for (int down : {16, 18, 13, 14, 22}) {
