@@ -1350,6 +1350,7 @@ int number(const std::string& text, int low, int high) {
 #include "chat.inc"
 #ifdef MM2_CALIBRATION
 #include "slot_check.inc"
+#include "replay.inc"
 #endif
 } // namespace mm2
 
@@ -1364,18 +1365,23 @@ int main(int argc, char** argv) try {
 #ifdef MM2_EXPERT_OFFSETS
                        "[--expert-offsets FILE] "
 #endif
+#ifdef MM2_CALIBRATION
+                       "[--replay | --check-slots N] "
+#endif
                        "[--input IDS.txt | id,id,... ...]");
     bool plan = std::string(argv[2]) == "--plan", compare = false;
     bool serve = std::string(argv[1]) == "--serve";
     require(!serve || (argc >= 4 && std::string(argv[2]) == "--model"), "expected --serve --model MODEL");
     int check_steps = 0;
+    bool replay_mode = false;
 #ifdef MM2_CALIBRATION
+    replay_mode = !serve && std::string_view(argv[2]) == "--replay";
     if (!serve && std::string(argv[2]) == "--check-slots") {
         require(argc > 3, "--check-slots expects a step count");
         check_steps = number(argv[3], 1, ChatLimit-1);
     }
 #endif
-    bool chat = check_steps || serve || std::string(argv[2]) == "--chat";
+    bool chat = check_steps || replay_mode || serve || std::string(argv[2]) == "--chat";
     Model model;
     model.study = std::string(argv[2]) == "--study";
     int limit = (plan || model.study || chat) ? 0 : number(argv[2], 0, Context);
@@ -1532,7 +1538,7 @@ int main(int argc, char** argv) try {
     model.resident_graph = model.decode_graph && (!fixed || std::string_view(fixed) != "0");
 #endif
 #ifdef MM2_CALIBRATION
-    if (check_steps) model.resident_graph = model.decode_graph;
+    if (check_steps || replay_mode) model.resident_graph = model.decode_graph;
 #endif
     require(!check_steps || check_steps < model.stride, "slot check exceeds the context");
     require(model.parallel == 1 || ((serve || plan || check_steps) && !model.study && !model.capture_context &&
@@ -1612,6 +1618,10 @@ int main(int argc, char** argv) try {
     if (model.host_cap == size_t(-1)) std::cerr << "GGUF files closed. Starting inference.\n";
     else std::cerr << "Loader finished. File-tier weights stay mapped during inference.\n";
 #ifdef MM2_CALIBRATION
+    if (replay_mode) {
+        replay(model);
+        return 0;
+    }
     if (check_steps) {
         check_slots(model, check_steps);
         return 0;
