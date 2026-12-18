@@ -29,11 +29,14 @@ std::vector<int> parse_ids(const std::string& input, size_t) {
 }
 
 struct Model {
-    bool elastic = true, device_greedy = true;
+    bool elastic = true, device_greedy = true, gpu_sampler = false;
     int picks = 0;
     mm2::RequestSchedule tuning;
     std::vector<mm2::RequestSchedule> schedules;
-    int greedy(int token, int pos) {
+    int sample(Sampler& sampler, std::vector<float>& row, const std::vector<int>& history, int) {
+        return sampler.next(row, history);
+    }
+    int draw_one(int token, int pos, mm2::Draw) {
         ++picks;
         std::vector<float> scores(Vocab);
         forward(&token, 1, pos, 1, &scores, false);
@@ -55,11 +58,13 @@ struct Model {
     std::vector<std::pair<int, int>> chunks;
 
     int widest = 0;
-    void decode(const mm2::DecodeRows& rows, std::vector<float>& logits) {
+    void decode(const mm2::DecodeRows& rows, std::vector<float>& logits, std::span<mm2::Draw> draws = {}) {
         widest = std::max(widest, rows.size);
         logits.assign(size_t(rows.size) * Vocab, 0.f);
         for (int t = 0; t < rows.size; ++t)
             logits[size_t(t) * Vocab + rows.token[t] + rows.slot[t] + rows.position[t]] = 10.f;
+        for (int t = 0; t < int(draws.size()); ++t)
+            draws[t].token = rows.token[t] + rows.slot[t] + rows.position[t];
     }
     void forward(const int* input, int count, int start, int, std::vector<float>* scores, bool prompt,
                  void* = nullptr, const std::function<void(int)>& progress = {}) {

@@ -30,7 +30,7 @@ void replay(Model& model) {
         const auto decode = Clock::now();
         for (int i = 0; i < steps; ++i) {
             if (model.device_greedy)
-                match += model.greedy(target[i], start+i) == target[i+1];
+                match += model.draw_one(target[i], start+i, {}) == target[i+1];
             else {
                 model.forward(target.data() + i, 1, start + i, 1, &scores, false);
                 check(target[i + 1]);

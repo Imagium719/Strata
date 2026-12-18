@@ -75,6 +75,7 @@ struct ChatRequest {
                     s.top_k >= 0 && s.top_k <= Vocab && s.window >= 0 && s.window <= stride &&
                     s.repetition >= .01 && s.repetition <= 10 && s.min_p >= 0 && s.min_p <= 1 &&
                     std::abs(s.presence) <= 2 && std::abs(s.frequency) <= 2, "invalid chat parameters");
+        s.seed = seed;
         s.rng.seed(seed);
         ids = parse_ids(input, stride);
         require(*std::max_element(ids.begin(), ids.end()) < Sampler::TokenCount, "invalid prompt token");
@@ -194,7 +195,8 @@ void chat_loop(Model& model, bool serve) {
             reason = "yield";
         }
         // Retries, probabilities, penalties and verify windows need full scores.
-        const bool greedy = model.device_greedy && q.logprobs < 0 && q.sampler.plain_greedy();
+        const bool device = q.logprobs < 0 && (model.gpu_sampler ||
+                             (model.device_greedy && q.sampler.plain_greedy()));
         while (!yielded && made < q.limit) {
             if (in.stop.load()) { reason = "cancel"; break; }
             const bool decode = made != 0;
@@ -202,7 +204,8 @@ void chat_loop(Model& model, bool serve) {
             const int rows = decode && lookup ? lookup->prepare(n+fed, cached.back(), q.limit-made) : 1;
             int picked = -1;
             if (decode) {
-                if (rows == 1 && greedy) picked = model.greedy(cached.back(), n+fed);
+                if (rows == 1 && device)
+                    picked = model.draw_one(cached.back(), n+fed, {&q.sampler, cached, made});
                 else if (rows == 1) model.forward(&cached.back(), 1, n+fed, 1, &scores, false);
                 else {
                     window.resize(size_t(rows) * Vocab);
@@ -217,7 +220,7 @@ void chat_loop(Model& model, bool serve) {
                 fed += decode;
                 if (rows > 1) std::copy_n(window.data() + size_t(i) * Vocab, Vocab, scores.begin());
                 if (q.logprobs >= 0) raw = scores;
-                int token = picked >= 0 ? picked : q.sampler.next(scores, cached);
+                int token = picked >= 0 ? picked : model.sample(q.sampler, scores, cached, made);
                 if (!closed && q.cap && made == q.cap && token != model.eos) token = EndThink;
                 closed |= token == EndThink;
                 std::cout << (serve ? "T " : "TOKEN ") << token;

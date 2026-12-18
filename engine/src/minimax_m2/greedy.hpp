@@ -18,16 +18,16 @@ struct GreedyHead {
     Result* result{};
 
     static size_t bytes() { return strata::kernels::argmax_rows_scratch_bytes(1); }
-    void launch(const float* logits, cudaStream_t stream) const {
+    void launch(const float* logits, cudaStream_t stream, int row = 0) const {
         namespace K = strata::kernels;
-        K::logits_nonfinite_rows(logits, 1, Vocab, result->bad, stream);
-        K::argmax_rows(logits, 1, Sampler::TokenCount, scratch, &result->token, stream);
+        K::logits_nonfinite_rows(logits, 1, Vocab, result[row].bad, stream);
+        K::argmax_rows(logits, 1, Sampler::TokenCount, scratch, &result[row].token, stream);
     }
     static int checked(const Result& pick) {
         for (auto bad : pick.bad)
             if (bad) throw std::runtime_error("invalid chat logits or top-k");
         if (pick.token < 0 || pick.token >= Sampler::TokenCount)
-            throw std::runtime_error("invalid greedy token");
+            throw std::runtime_error("invalid sampled token");
         return pick.token;
     }
 };

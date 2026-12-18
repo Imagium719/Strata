@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <numeric>
 #include <random>
+#include <span>
+#include <cstdint>
 #include <stdexcept>
 #include <vector>
 
@@ -18,6 +20,7 @@ struct Sampler {
     double temperature, top_p, repetition;
     double min_p = 0., presence = 0., frequency = 0.;
     int top_k, window;
+    uint64_t seed = 0;
     std::mt19937_64 rng;
     std::vector<int> order;
     std::vector<double> sums;
@@ -110,5 +113,14 @@ struct Sampler {
         auto it = std::upper_bound(sums.begin(), last + 1, pick);
         return order[(it == last + 1 ? last : it) - sums.begin()];
     }
+};
+
+// A row on the last GPU. Each slot has its own seed, draw index, optional
+// bias and penalty window. The input history is borrowed for a single call.
+struct Draw {
+    const Sampler* params = nullptr;
+    std::span<const int> history;
+    int step = 0;
+    int token = -1;
 };
 } // namespace mm2

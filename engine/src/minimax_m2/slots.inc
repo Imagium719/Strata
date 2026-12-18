@@ -58,7 +58,14 @@ struct DecodeSlots {
             const auto& ids = slots[i].history.ids;
             group.add(i, int(ids.size()) - 1, ids.back());
         }
-        model.decode(group, logits);
+        mm2::Draw draws[mm2::DecodeRows::MaxSlots];
+        if (model.gpu_sampler) {
+            for (int t = 0; t < group.size; ++t) {
+                auto& s = slots[group.slot[t]];
+                draws[t] = {&s.sampler, s.history.ids, s.made};
+            }
+            model.decode(group, logits, {draws, size_t(group.size)});
+        } else model.decode(group, logits);
         const auto stats = model.take_stats();
         if (group.size > 1)
             std::cerr << "batch rows=" << group.size << " misses=" << stats.misses
@@ -67,8 +74,11 @@ struct DecodeSlots {
             const int id = group.slot[t];
             auto& s = slots[id];
             auto& ids = s.history.ids;
-            std::copy_n(logits.data() + size_t(t)*Vocab, Vocab, row.begin());
-            const int token = s.sampler.next(row, ids);
+            int token = draws[t].token;
+            if (!model.gpu_sampler) {
+                std::copy_n(logits.data() + size_t(t)*Vocab, Vocab, row.begin());
+                token = s.sampler.next(row, ids);
+            }
             std::cout << "BT " << id << " " << token << std::endl;
             ++s.made;
             if (token == model.eos || s.made == s.limit) finish(id, token == model.eos ? "stop" : "length");

@@ -49,6 +49,8 @@ def add_options(p):
     p.add_argument("--vram-segment-mib", type=int, help="elastic VRAM segment size (default 512 MiB)")
     p.add_argument("--vram-reserve-mib", type=int, help="extra free VRAM to keep per GPU at startup")
     p.add_argument("--vram-mib", type=int, help="optional per-card VRAM cap")
+    p.add_argument("--gpu-sampler", action="store_true",
+                   help="use Strata's CUDA sampling chain and Philox RNG (up to 64 top-k candidates)")
     p.add_argument("--decode-graph", action="store_true",
                    help="use CUDA graphs to run resident experts while the CPU handles misses")
     p.add_argument("--parallel", type=int, default=1, help="independent conversations sharing batched decode (1..8)")
@@ -149,6 +151,8 @@ def config(a, *, bundle=None, preview=False):
         if not 1 <= a.kv_resident <= ctx:
             raise ValueError("--kv-resident must fit the context")
         args.extend(["--kv-resident", str(a.kv_resident)])
+    if a.gpu_sampler:
+        args.append("--gpu-sampler")
     if a.decode_graph:
         args.append("--decode-graph")
     if not 1 <= a.parallel <= min(8, batch):
