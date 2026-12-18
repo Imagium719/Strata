@@ -1,4 +1,6 @@
 """MiniMax's XML wrapper and named parameters, translated for Strata's stream parser."""
+import json
+import math
 import re
 
 OPEN = "<minimax:tool_call>"
@@ -90,3 +92,47 @@ class MiniMaxDialect:
                 out.append(self.opener)
             self.state = "text"
         return "".join(out)
+
+
+ALT_OPEN = "[TOOL_CALL]"
+_ALT = re.compile(r'\[TOOL_CALL\]\s*\{\s*tool\s*=>\s*"([\w.:-]+)"\s*,\s*args\s*=>\s*\{(.*?)\}\s*\}\s*\[/TOOL_CALL\]', re.S)
+_KEY = re.compile(r'--([\w.-]+)\s+')
+
+
+def alternate_call(text, schemas):
+    """Some M2.7 replies use a bracket block with JSON scalar arguments.
+    Require a whole answer and an exact declared schema. No shell parsing.
+    """
+    match = _ALT.fullmatch(text.strip())
+    if not match or match[1] not in schemas:
+        return None
+    params = schemas[match[1]].get("parameters") or {}
+    if not isinstance(params, dict):
+        return None
+    props, required = params.get("properties", {}), params.get("required", [])
+    if not isinstance(props, dict) or not isinstance(required, list):
+        return None
+    args, body = {}, match[2].strip()
+    while body:
+        key = _KEY.match(body)
+        if not key or key[1] in args or not isinstance(props.get(key[1]), dict):
+            return None
+        try:
+            value, end = json.JSONDecoder().raw_decode(body, key.end())
+        except (ValueError, RecursionError):
+            return None
+        if end < len(body) and not body[end].isspace():
+            return None
+        kind = props[key[1]].get("type")
+        if not ((kind == "string" and isinstance(value, str)) or (kind == "boolean" and type(value) is bool)
+                or (kind in ("integer", "number") and type(value) is int)
+                or (kind == "number" and type(value) is float and math.isfinite(value))):
+            return None
+        allowed = props[key[1]].get("enum")
+        if allowed is not None and (not isinstance(allowed, list) or value not in allowed):
+            return None
+        args[key[1]] = value
+        body = body[end:].lstrip()
+    if not all(isinstance(name, str) and name in args for name in required):
+        return None
+    return match[1], args

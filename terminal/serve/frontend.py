@@ -3168,14 +3168,47 @@ class MiniMaxOutputParser(OutputParser):
         super().__init__(*args, **kwargs)
         from serve import minimax_dialect
         self._dialect = minimax_dialect.MiniMaxDialect()
+        self._candidate = "" if self.schemas else None
+
+    @property
+    def clean(self) -> bool:
+        return super().clean and not self._dialect.buf and not self._candidate
+
+    def _hold_bracket(self, events):
+        if self._candidate is None:
+            return events
+        from serve.minimax_dialect import ALT_OPEN
+        out = []
+        for event in events:
+            if self._candidate is not None:
+                if event.kind == "reasoning" and not self._candidate:
+                    out.append(event)
+                    continue
+                if event.kind == "content" and len(self._candidate) + len(event.text) <= 8192:
+                    text = self._candidate + event.text
+                    prefix = text.lstrip()
+                    if ALT_OPEN.startswith(prefix) or prefix.startswith(ALT_OPEN):
+                        self._candidate = text
+                        continue
+                if self._candidate:
+                    out.append(Event("content", self._candidate))
+                self._candidate = None
+            out.append(event)
+        return out
 
     def feed(self, delta: str) -> list[Event]:
-        return super().feed(self._dialect.feed(delta))
+        return self._hold_bracket(super().feed(self._dialect.feed(delta)))
 
     def finish(self, reason: str | None = None) -> list[Event]:
+        from serve.minimax_dialect import alternate_call
         tail = self._dialect.feed("", final=True)
-        out = super().feed(tail) if tail else []
-        return out + super().finish(reason)
+        out = self._hold_bracket(super().feed(tail)) if tail else []
+        out += self._hold_bracket(super().finish(reason))
+        if self._candidate:
+            text, self._candidate = self._candidate, None
+            call = alternate_call(text, self.schemas) if reason in (None, "stop") else None
+            out.append(Event("tool_call", call=ToolCall(*call)) if call else Event("content", text))
+        return out
 
 
 class Ling32OutputParser(OutputParser):

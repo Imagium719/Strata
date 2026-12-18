@@ -169,6 +169,35 @@ class MiniMax(unittest.TestCase):
                 self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [{"city": "上海"}])
                 self.assertFalse("".join(e.text for e in events if e.kind == "content").strip())
 
+    def test_bracket_tool_block(self):
+        tool = {"name": "weather", "parameters": {"type": "object", "required": ["city"],
+                "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}}}
+        body = '[TOOL_CALL]\n{tool => "weather", args => {\n  --city "上海"\n}}\n[/TOOL_CALL]'
+
+        def parse(text, tools, *, reason="stop", thinking=False, width=1):
+            parser = server.parser_for_template(minimax_dialect.OPEN)(
+                thinking=thinking, tools=tools, declared_only=True, stream_tools=True)
+            events = [ev for i in range(0, len(text), width) for ev in parser.feed(text[i:i+width])]
+            events.extend(parser.finish(reason))
+            return [ev.call for ev in events if ev.kind == "tool_call"], "".join(
+                ev.text for ev in events if ev.kind == "content")
+
+        for width in (1, 7, 1024):
+            for thinking in (False, True):
+                calls, content = parse(("notes</think>\n" if thinking else "") + body, [tool],
+                                       thinking=thinking, width=width)
+                self.assertEqual([(c.name, c.arguments) for c in calls], [("weather", {"city": "上海"})])
+                self.assertFalse(content.strip())
+        both = body.replace('"上海"', '"上海" --days 2')
+        self.assertEqual(parse(both, [tool])[0][0].arguments, {"city": "上海", "days": 2})
+        for text in (body.replace("weather", "shell"), body.replace("--city", "--other"),
+                     body.replace('"上海"', '4'), body.replace('"上海"', '"A" --city "B"'),
+                     body.replace('"上海"', '"A" --days null'), body[:-1], body + " and then",
+                     "The note said " + body, "```\n" + body + "\n```"):
+            self.assertEqual(parse(text, [tool]), ([], text))
+        self.assertEqual(parse(body, []), ([], body))
+        self.assertEqual(parse(body, [tool], reason="length"), ([], body))
+
     def test_sampling_extensions(self):
         params = {"logit_bias": {"12": -100}, "logprobs": True, "top_logprobs": 3,
                   "allowed_token_ids": [4, 5], "seed": 0}
