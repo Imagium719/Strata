@@ -130,7 +130,23 @@ int main() try {
     r.count_window(First, step.data(), 1);
     r.rank_window(First, 0.f, 1.5f, moves);
     check(moves.size() == 2 && moves[0].cold != moves[1].cold, "expected two independent swaps");
-    for (auto& swap : moves) swap.owner->apply(swap, s);
+    AdaptCopies copies;
+    for (auto& swap : moves) swap.owner->apply(swap, s, &copies);
+    if (devices > 1) {
+        // A window spanning cards rejoins on the final stage's stream.
+        cudaStream_t last;
+        gpu(cudaSetDevice(1));
+        gpu(cudaStreamCreateWithFlags(&last, cudaStreamNonBlocking));
+        gpu(cudaSetDevice(0));
+        copies.join(last);
+        gpu(cudaSetDevice(1));
+        gpu(cudaStreamSynchronize(last));
+        gpu(cudaStreamDestroy(last));
+        gpu(cudaSetDevice(0));
+    } else {
+        copies.join(s);
+        gpu(cudaStreamSynchronize(s));
+    }
     check(r.at(First).device[240] && r.at(First).device[241], "wrong promoted experts");
     verify(r);
     moves.clear();

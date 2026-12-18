@@ -72,9 +72,9 @@ class MiniMax(unittest.TestCase):
                 setting.prefill_batch = size
                 with self.assertRaises(ValueError):
                     launcher.config(setting)
-            adapt = ["--adapt-every", "1", "--adapt-swaps", "80", "--adapt-decay", "0.97"]
+            adapt = ["--adapt-async", "1", "--adapt-every", "1", "--adapt-swaps", "80", "--adapt-decay", "0.97"]
             a = parser.parse_args(["minimax-m2", "--model-path", folder, *adapt, "--pool-workers", "7"])
-            self.assertEqual(server.engine_args(launcher.config(a))[-8:], adapt + ["--cpu-experts", "7"])
+            self.assertEqual(server.engine_args(launcher.config(a))[-10:], adapt + ["--cpu-experts", "7"])
             a.adapt_decay = float("nan")
             with self.assertRaises(ValueError):
                 launcher.config(a)

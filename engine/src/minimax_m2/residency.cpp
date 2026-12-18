@@ -12,6 +12,38 @@ void checked(cudaError_t status) {
 }
 } // namespace
 
+AdaptCopies::~AdaptCopies() {
+    if (!stream_) return;
+    int old = -1;
+    cudaGetDevice(&old);
+    if (old != device_) cudaSetDevice(device_);
+    cudaStreamSynchronize(stream_);
+    if (ready_) cudaEventDestroy(ready_);
+    cudaStreamDestroy(stream_);
+    if (old >= 0 && old != device_) cudaSetDevice(old);
+}
+
+cudaStream_t AdaptCopies::after(cudaStream_t reader) {
+    if (!stream_) {
+        checked(cudaGetDevice(&device_));
+        checked(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
+        checked(cudaEventCreateWithFlags(&ready_, cudaEventDisableTiming));
+    }
+    // Re-recording is safe once the wait has been submitted. All banks in
+    // a stage share this stream, including the rotations of pinned buffers.
+    checked(cudaEventRecord(ready_, reader));
+    checked(cudaStreamWaitEvent(stream_, ready_));
+    pending_ = true;
+    return stream_;
+}
+
+void AdaptCopies::join(cudaStream_t reader) {
+    if (!pending_) return;
+    checked(cudaEventRecord(ready_, stream_));
+    checked(cudaStreamWaitEvent(reader, ready_));
+    pending_ = false;
+}
+
 Residency::~Residency() {
     if (gpu_ < 0) return;
     int old = -1;
@@ -222,7 +254,7 @@ void Residency::restore_segment() {
 }
 
 int Residency::observe(int layer, const int* ids, int count, cudaStream_t stream,
-                       Helpers* helpers, int* peer_swaps) {
+                       Helpers* helpers, int* peer_swaps, AdaptCopies* copies) {
     if (!adaptive_ || count == 0) return 0;
     auto& l = layers_.at(layer - first_);
     if (!l.bound || !ids || count < 0 || count > MaxBatch)
@@ -260,7 +292,7 @@ int Residency::observe(int layer, const int* ids, int count, cudaStream_t stream
     if (move_peer) cold = peer;
     if (hot < 0 || cold < 0 || score(hot) < score(cold) + margin_) return 0;
 
-    return promote(layer, hot, cold, stream, move_peer ? helpers : nullptr, peer_swaps);
+    return promote(layer, hot, cold, stream, move_peer ? helpers : nullptr, peer_swaps, copies);
 }
 
 void Residency::count_window(int layer, const int* ids, int rows) {
@@ -298,12 +330,12 @@ void Residency::rank_window(int layer, float decay, float min_gain, std::vector<
     }
 }
 
-void Residency::apply(const Candidate& swap, cudaStream_t stream) {
+void Residency::apply(const Candidate& swap, cudaStream_t stream, AdaptCopies* copies) {
     if (swap.owner != this) throw std::logic_error("invalid expert swap owner");
-    promote(swap.layer, swap.hot, swap.cold, stream, nullptr, nullptr);
+    promote(swap.layer, swap.hot, swap.cold, stream, nullptr, nullptr, copies);
 }
 
-int Residency::promote(int layer, int hot, int cold, cudaStream_t stream, Helpers* peer, int* peer_swaps) {
+int Residency::promote(int layer, int hot, int cold, cudaStream_t stream, Helpers* peer, int* peer_swaps, AdaptCopies* copies) {
     auto& l = layers_.at(layer-first_);
     if (hot < 0 || hot >= l.plan.count || cold < 0 || cold >= l.plan.count ||
         !l.map.host[hot] || l.parked[hot] || l.staged[hot] || (!peer && !l.map.device[cold]))
@@ -320,6 +352,7 @@ int Residency::promote(int layer, int hot, int cold, cudaStream_t stream, Helper
     if (peer) {
         // The helper uses another stream. Join the primary's last read
         // before the promoted RAM allocation can be recycled.
+        if (copies) copies->join(stream);
         checked(cudaStreamSynchronize(stream));
         peer->swap(layer, cold+l.plan.offset, hot+l.plan.offset, scratch.free, map.host[hot], bytes);
         --*peer_swaps;
@@ -331,10 +364,11 @@ int Residency::promote(int layer, int hot, int cold, cudaStream_t stream, Helper
     int slot = cache_.slot_of(layer, cold);
     if (slot < 0 || cache_.device_slot(slot) != map.device[cold] || cache_.slot_of(layer, hot) >= 0)
         throw std::runtime_error("M2 residency and slot table disagree");
+    if (copies) stream = copies->after(stream);
     checked(cudaMemcpyAsync(scratch.free, map.device[cold], bytes, cudaMemcpyDeviceToHost, stream));
     std::string err;
     if (!cache_.fill_slot(slot, map.host[hot], stream, err, bytes)) throw std::runtime_error(err);
-    checked(cudaStreamSynchronize(stream));
+    if (!copies) checked(cudaStreamSynchronize(stream));
     cache_.replace(layer, cold, hot);
     map.host[cold] = scratch.free;
     scratch.free = const_cast<unsigned char*>(map.host[hot]);

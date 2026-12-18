@@ -14,6 +14,23 @@
 
 namespace mm2 {
 
+// A stage visits each layer once. Its exchanges can trail behind the
+// readers, provided they rejoin before the next pass uses the layer.
+class AdaptCopies {
+  public:
+    AdaptCopies() = default;
+    ~AdaptCopies();
+    AdaptCopies(const AdaptCopies&) = delete;
+    AdaptCopies& operator=(const AdaptCopies&) = delete;
+    cudaStream_t after(cudaStream_t reader);
+    void join(cudaStream_t reader);
+  private:
+    int device_ = -1;
+    cudaStream_t stream_{};
+    cudaEvent_t ready_{};
+    bool pending_ = false;
+};
+
 // One owner per card. Layer indices are global. Expert IDs stay unchanged across swaps.
 class Helpers;
 class Residency {
@@ -71,7 +88,7 @@ class Residency {
     };
     void count_window(int layer, const int* ids, int rows);
     void rank_window(int layer, float decay, float min_gain, std::vector<Candidate>& options);
-    void apply(const Candidate& swap, cudaStream_t stream);
+    void apply(const Candidate& swap, cudaStream_t stream, AdaptCopies* copies = nullptr);
 
     // Disabling adaptation freezes the current placement. For a static baseline, run it first.
     void set_adaptive(bool on) { adaptive_ = on; }
@@ -79,7 +96,7 @@ class Residency {
     // Call after the last consumer of this layer's slots, on the stream joining all readers.
     // ids is the token-major host array of count * Top routes. Returns the number of swaps.
     int observe(int layer, const int* ids, int count, cudaStream_t stream, Helpers* helpers = nullptr,
-                int* peer_swaps = nullptr);
+                int* peer_swaps = nullptr, AdaptCopies* copies = nullptr);
 
   private:
     struct State {
@@ -92,7 +109,7 @@ class Residency {
         bool bound = false;
         std::bitset<Experts> staged, parked;
     };
-    int promote(int layer, int hot, int cold, cudaStream_t stream, Helpers* peer, int* peer_swaps);
+    int promote(int layer, int hot, int cold, cudaStream_t stream, Helpers* peer, int* peer_swaps, AdaptCopies* copies);
     struct FreePinned {
         void operator()(unsigned char* data) const { cudaFreeHost(data); }
     };

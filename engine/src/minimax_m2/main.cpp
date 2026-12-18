@@ -152,6 +152,7 @@ struct Counters {
 struct Card : PromptBuffers {
     std::mutex lock;
     Residency banks[BatchMoe::MaxGroups];
+    std::unique_ptr<AdaptCopies> copies;
     BatchMoe moe;
     DecodeGraph graph;
     StageSchedule schedule;
@@ -281,7 +282,7 @@ struct Model {
     std::string tensor_map, cache_order;
     ExpertProfile profile;
     void save_profile(bool closing);
-    bool adaptive = false, rp_cache = false;
+    bool adaptive = false, rp_cache = false, adapt_async = false;
     bool window_adapt = false;
     int adapt_every = 4, adapt_swaps = 96, adapt_step = 0;
     float adapt_decay = strata::program::kAdaptDecayDefault, adapt_min_gain = 1.5f;
@@ -555,6 +556,7 @@ void Model::load(const std::string& path, bool plan) {
         Card& c = cards[d];
         c.init(d, biggest, permanent_rows(), capacity, stride, d + 1 == n_cards ? outputs() : 0,
                mode, fast_experts);
+        if (adapt_async) c.copies = std::make_unique<AdaptCopies>();
         if ((device_greedy || gpu_sampler) && d + 1 == n_cards) {
             head_pick.scratch = c.allocate<Byte>(GreedyHead::bytes());
             head_pick.result = c.allocate<GreedyHead::Result>(parallel);
@@ -1050,14 +1052,23 @@ void Model::adapt_window() {
     int device = n_cards - 1;
     for (const auto& move : proposals) {
         const int d = layers[move.layer].card;
-        if (device != d) GPU(cudaSetDevice(d));
+        if (device != d) {
+            // Proposals are ordered by layer. Join each finished device to
+            // the last stage, where the output head synchronizes this pass.
+            if (device != n_cards-1 && cards[device].copies)
+                cards[device].copies->join(cards[n_cards-1].stream);
+            GPU(cudaSetDevice(d));
+        }
         device = d;
         auto& c = cards[d];
-        move.owner->apply(move, c.stream);
+        move.owner->apply(move, c.stream, c.copies.get());
         ++c.stats.swaps;
         c.stats.exchange += move.bytes;
     }
-    if (device != n_cards - 1) GPU(cudaSetDevice(n_cards-1));
+    if (device != n_cards - 1) {
+        if (cards[device].copies) cards[device].copies->join(cards[n_cards-1].stream);
+        GPU(cudaSetDevice(n_cards-1));
+    }
 }
 
 std::string Model::calibration_info() const {
@@ -1275,7 +1286,7 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, Outpu
                 c.banks[j].count_window(i, selected, rows);
                 continue;
             }
-            int swaps = c.banks[j].observe(i, selected, rows, s, helpers.get(), &peer_swaps);
+            int swaps = c.banks[j].observe(i, selected, rows, s, helpers.get(), &peer_swaps, c.copies.get());
             c.stats.swaps += swaps;
             c.stats.exchange += swaps * l.groups[j].layout.bytes;
         }
@@ -1295,6 +1306,7 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, Outpu
                       << " update=" << c.schedule.updates << "\n";
     }
     if (window_adapt && adaptive && !prompt && !req && last == Layers) adapt_window();
+    if (c.copies) c.copies->join(s);
     if (last != Layers)
         GPU(cudaMemcpyAsync(bridge, c.x, bytes, cudaMemcpyDeviceToHost, s));
     else if (req && req->score_start >= 0) {
@@ -1640,6 +1652,8 @@ int main(int argc, char** argv) try {
             model.suffix = number(value(), 3, 32);
         } else if (arg == "--lookup-max-t") {
             model.lookup_t = number(value(), 2, Lookup::MaxRows);
+        } else if (arg == "--adapt-async") {
+            model.adapt_async = number(value(), 0, 1);
         } else if (arg == "--adapt-every" || arg == "--adapt-swaps") {
             model.window_adapt = true;
             if (arg == "--adapt-every") model.adapt_every = number(value(), 0, 1048576);
@@ -1829,6 +1843,8 @@ int main(int argc, char** argv) try {
 #endif
     const char* greedy = std::getenv("STRATA_MM2_GPU_GREEDY");
     model.device_greedy = model.decode_graph && (!greedy || std::string_view(greedy) != "0");
+    if (model.adapt_async)
+        require(model.adaptive && (chat || plan), "--adapt-async requires --adaptive with chat, serve or plan");
     if (model.window_adapt) {
         require(model.adaptive && (chat || plan), "adaptive settings require --adaptive and chat, serve or plan");
         if (!model.adapt_every || !model.adapt_swaps) model.adaptive = false;

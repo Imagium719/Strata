@@ -62,6 +62,7 @@ def add_options(p):
                    help="save between requests (default 10, 0 for clean exit only)")
     p.add_argument("--fixed-expert-cache", action="store_true",
                    help="keep the initial expert placement for comparisons across requests")
+    p.add_argument("--adapt-async", type=int, choices=(0, 1), help="overlap expert swaps with later layers")
     p.add_argument("--adapt-every", type=int, metavar="N", help="update expert usage every N decode windows")
     p.add_argument("--adapt-swaps", type=int, metavar="N", help="cap swaps per update across all stages")
     p.add_argument("--adapt-decay", type=float, metavar="FACTOR", help="multiply usage after each update (0..1)")
@@ -167,7 +168,7 @@ def config(a, *, bundle=None, preview=False):
         if not 3 <= a.suffix_draft <= 32 or not 2 <= a.lookup_max_t <= min(8, batch):
             raise ValueError("--suffix-draft expects 3..32, --lookup-max-t expects 2..8 within --prefill-batch")
         args.extend(["--suffix-draft", str(a.suffix_draft), "--lookup-max-t", str(a.lookup_max_t)])
-    for flag, v, high in (("--adapt-every", a.adapt_every, 1048576), ("--adapt-swaps", a.adapt_swaps, 62*256),
+    for flag, v, high in (("--adapt-async", a.adapt_async, 1), ("--adapt-every", a.adapt_every, 1048576), ("--adapt-swaps", a.adapt_swaps, 62*256),
                           ("--adapt-decay", a.adapt_decay, 1), ("--adapt-min-gain", a.adapt_min_gain, 1048576)):
         if v is not None:
             if a.fixed_expert_cache or not 0 <= v <= high:

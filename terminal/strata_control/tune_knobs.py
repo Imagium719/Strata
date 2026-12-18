@@ -88,6 +88,8 @@ ARMS: tuple[Arm, ...] = (
     Arm("m2_cpu_misses", "Run cache misses on the CPU", "placement",
         {"--cpu-experts": "auto", "--pcie-frac": 0.0}, families=("minimax-m2",), backends=("cuda",),
         classes=("M",), needs=("cold_experts", "no_cpu_pool")),
+    Arm("m2_async", "Overlap expert exchanges with later layers", "nonrepeatable", {"--adapt-async": 1},
+        families=("minimax-m2",), backends=("cuda",), classes=("M",), needs=("cold_experts", "adaptive_cache")),
     Arm("m2_adapt", "Update the expert cache every step", "placement",
         {"--adapt-every": 1, "--adapt-swaps": 80, "--adapt-decay": 0.97},
         families=("minimax-m2",), backends=("cuda",), classes=("M",), needs=("cold_experts", "adaptive_cache")),

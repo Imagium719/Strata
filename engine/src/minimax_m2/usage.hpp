@@ -41,6 +41,7 @@ The Terminal's minimax-m2 command sets the tokenizer and model defaults.
   --balance-layers
   --cache-order FILE
   --adaptive
+  --adapt-async 0|1
   --adapt-every N
   --adapt-swaps N
   --adapt-decay FACTOR
