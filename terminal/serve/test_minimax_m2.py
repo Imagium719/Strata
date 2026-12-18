@@ -7,6 +7,7 @@ import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 TERMINAL = Path(__file__).resolve().parents[1]
 if str(TERMINAL) not in sys.path:
@@ -17,6 +18,23 @@ from strata_cli import minimax_m2_cmd as launcher
 
 
 class MiniMax(unittest.TestCase):
+    def test_saved_tuning_applied_at_server_start(self):
+        class StartupChecked(Exception):
+            pass
+
+        cfg = {"arch": "minimax-m2", "exe": m2.EXE, "args": ["--model", "test.m2rp"]}
+        tuned = {**cfg, "args": [*cfg["args"], "--decode-graph"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "run.json"
+            path.write_text(json.dumps(cfg), encoding="utf-8")
+            with patch.object(server, "apply_saved_tuning", return_value=tuned) as apply, \
+                    patch.object(server, "lift_reasoning_effort_arg", side_effect=StartupChecked) as ready:
+                with self.assertRaises(StartupChecked):
+                    server.main(["--engine", "strata", "--config", str(path)])
+                apply.assert_called_once_with(cfg)
+                ready.assert_called_once_with(tuned)
+                self.assertIn("--decode-graph", server.engine_args(tuned))
+
     def test_profile(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
