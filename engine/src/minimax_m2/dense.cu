@@ -1,6 +1,7 @@
 #include "dense.hpp"
 #include "ops.hpp"
 #include "strata/kernels/dense_i8_tc.hpp"
+#include "strata/kernels/rope_scaling.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include <algorithm>
 #include <stdexcept>
@@ -8,6 +9,80 @@
 namespace mm2 {
 namespace {
 constexpr int Threads = 256;
+
+// Use the same full-row reduction as Strata native QSA. In particular,
+// MiniMax normalizes all 6144 query channels before the per-head rotation.
+__device__ __forceinline__ float warp_reduce(float v) {
+#pragma unroll
+    for (int step = 16; step; step /= 2) v += __shfl_xor_sync(0xffffffffu, v, step);
+    return v;
+}
+
+template<int N>
+__device__ __forceinline__ float rms_scale(float sum) {
+    static_assert(N % 1024 == 0);
+    const int lane = threadIdx.x % 32;
+    __shared__ float sums[32];
+    sum = warp_reduce(sum);
+    if (!lane) sums[threadIdx.x / 32] = sum;
+    __syncthreads();
+    return rsqrtf(warp_reduce(sums[lane]) / N + 1.e-6f);
+}
+
+template<bool Add>
+__global__ __launch_bounds__(1024) void hidden_norm(float* x, const float* delta, const float* gamma, float* y) {
+    static_assert(Hidden == 3 * 1024);
+    const int base = blockIdx.x * Hidden;
+    float values[3], sum = 0;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int i = base + j * 1024 + threadIdx.x;
+        float v = x[i];
+        if constexpr (Add) {
+            v += delta[i];
+            x[i] = v;
+        }
+        values[j] = v;
+        sum += v * v;
+    }
+    const float scale = rms_scale<Hidden>(sum);
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int i = j * 1024 + threadIdx.x;
+        y[base + i] = scale * values[j] * gamma[i];
+    }
+}
+
+template<int N>
+__device__ __forceinline__ void rotate_row(float* x, const float* gamma, int pos, float theta_scale) {
+    const int i = threadIdx.x, lane = i % 32;
+    float sum = 0.f;
+#pragma unroll
+    for (int col = i; col < N; col += 1024) sum += x[col] * x[col];
+    const float scale = rms_scale<N>(sum);
+    float c, s;
+    strata::kernels::rope_scaled_angle(pos * powf(theta_scale, float(lane)), 1.f, 0.f, 0.f, 0.f, 1.f, lane, c, s);
+    // After the barrier each lane owns a pair. The second half of each
+    // 128-wide head receives the scale and weights, with no rotation.
+#pragma unroll
+    for (int j = (i / 32) * 64 + lane; j < N; j += 2048) {
+        const float a = scale * x[j] * gamma[j];
+        const float b = scale * x[j + 32] * gamma[j + 32];
+        x[j] = j % Head < 64 ? a * c - b * s : a;
+        x[j + 32] = j % Head < 64 ? a * s + b * c : b;
+    }
+}
+
+__global__ __launch_bounds__(1024) void qk_norm(float* q, float* k, const float* qw, const float* kw,
+                                                const int* positions, float theta_scale) {
+    const int token = blockIdx.x / 2;
+    const int pos = positions[token * (Q / Head)];
+    if (blockIdx.x & 1)
+        rotate_row<KV>(k + token * KV, kw, pos, theta_scale);
+    else
+        rotate_row<Q>(q + token * Q, qw, pos, theta_scale);
+}
+
 
 // Compute several router logits for each loaded weight and activation.
 // Each warp then reduces whole dot products. Combine the eight partials
@@ -57,6 +132,19 @@ __global__ void gate_rows(const float* x, const float* matrix, float* logits, in
     }
 }
 } // namespace
+
+void rms_hidden(float* x, const float* delta, const float* gamma, float* y, int rows, cudaStream_t stream) {
+    if (delta) hidden_norm<true><<<rows, 1024, 0, stream>>>(x, delta, gamma, y);
+    else hidden_norm<false><<<rows, 1024, 0, stream>>>(x, nullptr, gamma, y);
+    if (auto status = cudaGetLastError(); status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
+
+void rms_rotate(float* q, float* k, const float* qw, const float* kw, const int* positions,
+                int rows, cudaStream_t stream) {
+    const float theta_scale = powf(5000000.f, -2.f / 64);
+    qk_norm<<<rows * 2, 1024, 0, stream>>>(q, k, qw, kw, positions, theta_scale);
+    if (auto status = cudaGetLastError(); status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
 
 void gate(const float* x, const float* matrix, float* logits, cudaStream_t s) {
     gate_rows<1, 1><<<Experts, Threads, 0, s>>>(x, matrix, logits, 1);

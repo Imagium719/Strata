@@ -1098,6 +1098,7 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, Outpu
     auto s = c.stream;
     K::RopeScaling rope;
     rope.freq_base = 5000000;
+    const bool fast_norm = fast_attention && K::native_norm_rope_usable(Head, 64);
     const size_t bytes = rows * Hidden * sizeof(float);
     // Each position is repeated once per head. Q and K have different head counts.
     const int key_base = rows * (Q / Head);
@@ -1137,16 +1138,21 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, Outpu
             auto rms = [&](float* in, const char* name, float* out, int width) {
                 K::native_qsa_rms_norm_weighted(in, l.f32(name), out, width, rows, 1e-6f, s);
             };
-            rms(c.x, "attn_norm.weight", c.norm, Hidden);
+            if (fast_norm) rms_hidden(c.x, nullptr, l.f32("attn_norm.weight"), c.norm, rows, s);
+            else rms(c.x, "attn_norm.weight", c.norm, Hidden);
             K::quantize_q8_1_rows(c.norm, rows, Hidden, c.quant, s);
             dense_q8(l.weights.at("attn_q.weight"), c.quant, c.q, Hidden, Q, rows, s, use_fast_projections);
             dense_q8(l.weights.at("attn_k.weight"), c.quant, c.k, Hidden, KV, rows, s, use_fast_projections);
             dense_q8(l.weights.at("attn_v.weight"), c.quant, c.v, Hidden, KV, rows, s, use_fast_projections);
             // M2 normalizes the entire projection first, then rotates 64 channels per head.
-            rms(c.q, "attn_q_norm.weight", c.q, Q);
-            rms(c.k, "attn_k_norm.weight", c.k, KV);
-            rotate_heads(c.q, rows * Q / Head, rope, c.positions, s);
-            rotate_heads(c.k, rows * KV / Head, rope, c.positions + key_base, s);
+            if (fast_norm)
+                rms_rotate(c.q, c.k, l.f32("attn_q_norm.weight"), l.f32("attn_k_norm.weight"), c.positions, rows, s);
+            else {
+                rms(c.q, "attn_q_norm.weight", c.q, Q);
+                rms(c.k, "attn_k_norm.weight", c.k, KV);
+                rotate_heads(c.q, rows * Q / Head, rope, c.positions, s);
+                rotate_heads(c.k, rows * KV / Head, rope, c.positions + key_base, s);
+            }
             static const bool grouped_gqa = [] {
                 const char* value = std::getenv("STRATA_MM2_GQA");
                 return value && !std::strcmp(value, "1");
@@ -1170,8 +1176,11 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, Outpu
                           mode, fast_attention, split_decode && !prompt, c.rotated_q);
             K::quantize_q8_1_rows(c.att, rows, Q, c.quant, s);
             dense_q8(l.weights.at("attn_output.weight"), c.quant, c.tmp, Q, Hidden, rows, s, use_fast_projections);
-            residual(c.x, c.tmp, s, rows);
-            rms(c.x, "ffn_norm.weight", c.norm, Hidden);
+            if (fast_norm) rms_hidden(c.x, c.tmp, l.f32("ffn_norm.weight"), c.norm, rows, s);
+            else {
+                residual(c.x, c.tmp, s, rows);
+                rms(c.x, "ffn_norm.weight", c.norm, Hidden);
+            }
             if (req && req->capture_length && req->score_start < 0)
                 req->capture(i, pos, rows, c.norm, s);
             if (c.file) c.file->stage_input(c.norm, rows, s);
