@@ -17,11 +17,12 @@ __device__ __forceinline__ void decode_gate_pair(const DecodeExpert& expert, con
     row_dotn<Type, 4>(rows, x, mm2::Hidden / 256, threadIdx.x & 31, value);
 }
 
-// Sixteen warps produce a complete 32-element Q8_1 block. Each warp keeps
-// the same dot reduction as the native single-entry gate and up projections.
+// Sixteen warps produce one Q8_1 block. Cycle through router ranks along
+// grid.x in both launches. Short and missing experts then leave room for
+// blocks from the wider projections in the same wave.
 __global__ void __launch_bounds__(512) decode_gate(const DecodeExpert* experts, int count, const int* ids,
                                                     const block_q8_1* x, block_q8_1* h) {
-    const int rank = blockIdx.y, id = ids[rank], first = blockIdx.x * 32;
+    const int rank = blockIdx.x, id = ids[rank], first = blockIdx.y * 32;
     if (id < 0 || id >= count) return;
     const auto& e = experts[id];
     if (!e.weights || first >= e.width) return;
@@ -48,7 +49,7 @@ __global__ void __launch_bounds__(512) decode_gate(const DecodeExpert* experts, 
 
 template <int Type>
 __device__ __forceinline__ void decode_down_rows(const DecodeExpert& expert, const block_q8_1* h, float* output) {
-    const int row = int(blockIdx.x) * 32 + (threadIdx.x >> 5);
+    const int row = int(blockIdx.y) * 32 + (threadIdx.x >> 5);
     const uint8_t* down = expert.weights + 2 * expert.gu_row * expert.width;
     const uint8_t* rows[4];
 #pragma unroll
@@ -63,7 +64,7 @@ __device__ __forceinline__ void decode_down_rows(const DecodeExpert& expert, con
 
 __global__ void __launch_bounds__(256) decode_down(const DecodeExpert* experts, int count, const int* ids,
                                                     const block_q8_1* h, float* parts) {
-    const int rank = blockIdx.y, id = ids[rank];
+    const int rank = blockIdx.x, id = ids[rank];
     if (id < 0 || id >= count) return;
     const auto& e = experts[id];
     if (!e.weights) return;
@@ -84,8 +85,8 @@ void mixed_decode(const DecodeExpert* experts, int count, const int* ids, const 
                   float* parts, cudaStream_t stream) {
     static_assert(Hidden == 3072 && Ffn == 1536 && Top == 8);
     auto* h = static_cast<block_q8_1*>(scratch);
-    strata::kernels::decode_gate<<<dim3(Ffn / 32, Top), 512, 0, stream>>>(
+    strata::kernels::decode_gate<<<dim3(Top, Ffn / 32), 512, 0, stream>>>(
         experts, count, ids, static_cast<const block_q8_1*>(input), h);
-    strata::kernels::decode_down<<<dim3(Hidden / 32, Top), 256, 0, stream>>>(experts, count, ids, h, parts);
+    strata::kernels::decode_down<<<dim3(Top, Hidden / 32), 256, 0, stream>>>(experts, count, ids, h, parts);
 }
 } // namespace mm2
