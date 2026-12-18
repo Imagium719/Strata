@@ -96,14 +96,24 @@ several times. Ordinary launches skip this step.
 * **Quick tune** is available through `launch --tune quick` and the desktop
   **Tune model** action. Use `--tune thorough` for more trials. Add
   `--tune-allow-small` to try placements that can change rounding and replies.
-  `--retune` repeats a measurement. A start can use a saved tuning without
-  measuring again.
+  A thorough run can try leaving another core free. Use `--retune` after
+  changing the hardware or the workload. A start can use a saved tuning
+  without measuring again.
 * **Engine calibration** tests the PCIe share, CPU worker count, adaptive
   expert exchanges and prompt pipeline when applicable. With all experts in
   VRAM there are no CPU misses to tune. Use the commands below for a separate
   profile with an explicit review and rollback. The two tuners are alternative
   workflows. The runtime can also adjust the CPU share as it measures each
   stage during decode.
+
+For a quick comparison with CPU assistance, add
+`--set cpu-experts=auto --set pcie-frac=auto --tune quick --tune-allow-small`
+to the launch above. The engine sizes its worker pool at startup. On Linux
+it considers the process's CPU affinity. For a wider search over worker
+counts, use engine calibration with `--cpu-experts auto`. It tries the
+live pool size and smaller counts. Extra counts can come from the number
+of performance cores or the cores per socket. Review a report on the same
+CPU set that measured it. Changing the set invalidates the report.
 
 ```sh
 python terminal/strata.py minimax-m2 --model-path "$MODEL" --gpu 0,1 \
