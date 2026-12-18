@@ -31,7 +31,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_qsa.hpp"
-#include "strata/kernels/native_rope.hpp"
+#include "rope.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -1133,8 +1133,8 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, Outpu
             // M2 normalizes the entire projection first, then rotates 64 channels per head.
             rms(c.q, "attn_q_norm.weight", c.q, Q);
             rms(c.k, "attn_k_norm.weight", c.k, KV);
-            K::native_rope_apply(c.q, c.q, rows * Q / Head, Head, 64, rope, c.positions, s);
-            K::native_rope_apply(c.k, c.k, rows * KV / Head, Head, 64, rope, c.positions + key_base, s);
+            rotate_heads(c.q, rows * Q / Head, rope, c.positions, s);
+            rotate_heads(c.k, rows * KV / Head, rope, c.positions + key_base, s);
             static const bool grouped_gqa = [] {
                 const char* value = std::getenv("STRATA_MM2_GQA");
                 return value && !std::strcmp(value, "1");
@@ -1931,7 +1931,16 @@ int main(int argc, char** argv) try {
 #endif
     if (chat) {
         require(!serve || model.eos == 200020, "M2.7 server expects EOS 200020");
-        chat_loop(model, serve);
+        try {
+            chat_loop(model, serve);
+        } catch (const std::exception& ex) {
+            if (!serve) throw;
+            // The detached LineInput reader may still own stdin while the
+            // client waits for a reply. Avoid blocking on it during shutdown.
+            std::cerr << "strata-minimax-m2: " << ex.what() << std::endl;
+            std::cout << "ERR engine inference failed" << std::endl;
+            std::_Exit(1);
+        }
         return 0;
     }
     if (model.study) {
