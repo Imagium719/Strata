@@ -860,6 +860,12 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         cfg["args"] = [a for a in cfg["args"] if a != "--open"]
     if log and not own_log_path(base):
         cfg["log"] = log
+    if s.family == "minimax-m2":
+        # The shape engine already has its ordered GPU list and typed options.
+        carry_settings(cfg, prev, effort_asked=bool(s.thinking), base=base)
+        if "idle_unload_s" in base:
+            cfg["idle_unload_s"] = base["idle_unload_s"]
+        return cfg
     apply_cards(cfg, gpus)
     from strata_control import drafting as _drafting
     exe_low = str(cfg.get("exe") or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
@@ -1216,6 +1222,7 @@ class Runner:
                  retune: bool = False, restart: bool = False, confirm_restart: Callable[[str, str], bool] | None = None,
                  after_check: Callable[[], None] | None = None):
         self.s = s
+        self.minimax_pack = None
         self.after_check = after_check        # called once when nothing blocks the launch (no server, the same one, or "Restart" was answered): the screens save the preset then
         self.restart = restart                # --restart: a server that serves other choices (or holds this port) is stopped and replaced without asking
         self.confirm_restart = confirm_restart  # the screens: asked (question, detail) once; True = restart. None (no screens) and no --restart: refuse in one line
@@ -1477,7 +1484,7 @@ class Runner:
 
     def is_native_strata_family(self) -> bool:
         """A custom native .strata engine family (Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air or Qwen4-35B-A3B): built-in drafter and Vision shard, no external GGUF pack or Qwen tuner."""
-        return self.is_hy4() or self.is_inkling() or self.is_ling32() or self.is_qwen4()
+        return self.is_hy4() or self.is_inkling() or self.is_ling32() or self.is_qwen4() or self.s.family == "minimax-m2"
 
     def model_title(self) -> str | None:
         """The chosen model's title ("Q4 Lite Shape"), which the lines about its engine name instead of the geometry's name; None when the table has none."""
@@ -2481,6 +2488,11 @@ class Runner:
     def check_own_files(self) -> None:
         """The person's own model files, looked at once: a path that is not there or holds no model is said in plain words first, and the
         files are matched to the catalog model (resolve_own_files). Nothing else is done with a path that was already checked."""
+        if self.s.family == "minimax-m2":
+            if self.minimax_pack is None:
+                from strata_cli.launch import minimax
+                self.minimax_pack = minimax.check(self)
+            return
         if S.is_hy4_gguf(self.s) and not self.s.model_path:
             path = self.catalog.installed_config("hy4-flash-q4_k_m")
             if path:
@@ -2799,10 +2811,13 @@ class Runner:
             self.key_written = True
             self.emit("config", self.key_written_notice, None, level="warn")
 
-    def build_config(self, base_path: Path) -> Path:
+    def build_config(self, base_path: Path | dict) -> Path:
         from strata_control import tune_knobs
-        base = read_config(base_path)
-        self.repair_hip_card(base_path, base)                # an AMD config that lost its card: the engine package says which one runs it, before anything is saved (f-gpukey's rule, for the launch too)
+        if isinstance(base_path, dict):
+            base = base_path
+        else:
+            base = read_config(base_path)
+            self.repair_hip_card(base_path, base)                # an AMD config that lost its card: the engine package says which one runs it, before anything is saved (f-gpukey's rule, for the launch too)
         if base.get("arch") == "hy4-flash":
             from strata_control import hy4_flash
             hy4_flash.defaults(self.s, self.catalog.computer(), self.catalog.src)
@@ -2816,7 +2831,7 @@ class Runner:
         for note in notes:
             self.emit("config", note, None, level="warn")
         cfg = derive_config(base, self.s, bool_flags=tune_knobs.BOOL_FLAGS,
-                            log=str(launch_dir() / f"{self.name}.engine.log"), gpus=cards_for_launch(self.s, self.catalog, base=base),
+                            log=str(launch_dir() / f"{self.name}.engine.log"), gpus=None if self.minimax_pack else cards_for_launch(self.s, self.catalog, base=base),
                             prev=previous, defaults=defaults, expert_skip_ok=S.expert_skip_applies(self.s, self.catalog.computer()))
         if self.is_inkling():                                # a --kv the Inkling engine does not take is said, never dropped quietly
             kv_note = S.inkling_kv_note(self.s.kv, cfg.get("backend"))
@@ -2829,9 +2844,10 @@ class Runner:
                       " (a model's own settings and this launch's choices take priority).", None)
         if base.get("arch") == "hy4-flash":
             hy4_flash.apply_runtime_defaults(cfg, self.s, self.catalog.computer())
-        self.say_remembered_cards(base)
-        self.apply_four_card(cfg)
-        self.apply_split_engine(cfg)
+        if not self.minimax_pack:
+            self.say_remembered_cards(base)
+            self.apply_four_card(cfg)
+            self.apply_split_engine(cfg)
         wait = self.start_wait()
         if wait > 600 and not cfg.get("engine_ready_s"):     # the server's own wait for the engine (900 s) must not end before the start's
             cfg["engine_ready_s"] = wait + 60
@@ -2959,8 +2975,8 @@ class Runner:
         from strata_control import profiles
         name = self.profile
         parallel = self.s.parallel if self.s.parallel else (getattr(self, "four_card_parallel", None) or self.catalog_parallel(config))
-        if self.is_hy4() or self.is_ling32():
-            parallel = None                                  # one request at a time (the engine has no slots)
+        if self.is_hy4() or self.is_ling32() or self.s.family == "minimax-m2":
+            parallel = None  # no slots or a model-specific --parallel in the base config
         if self.is_qwen4():
             from strata_control import qwen4_family          # a .strata build: the profile carries a number of requests only where the engine takes one (STRATA_BUILD_FLAG_READY["parallel"]) and Loop is off
             if str(self.s.model) in qwen4_family.BUILDS and (not qwen4_family.parallel_offered(str(self.s.model), self.loop_backend()) or str(self.s.loop or "").lower() == "on"):
@@ -3854,6 +3870,9 @@ class Runner:
         self.keep_saved_off()                                # the plan names the drafter the start will run
         self.keep_saved_word()
         self.check_own_files()
+        if self.minimax_pack:
+            from strata_cli.launch import minimax
+            return minimax.plan(self, STAGES)
         if S.is_hy4_gguf(s):
             from strata_control import hy4_flash
             hy4_flash.defaults(s, self.catalog.computer(), self.catalog.src)
@@ -4156,18 +4175,23 @@ class Runner:
                 if reused is not None:
                     return reused
                 self.say_last_run()                          # 0217 item 7: what happened to the last run is on the screen, not only in the server log
-            self.ensure_engine()
+            if self.minimax_pack:
+                from strata_cli.launch import minimax
+                base = minimax.prepare(self)
+            else:
+                self.ensure_engine()
             self.check_cancel()
             if start:
                 self.stop_before_setup()
                 self.check_cancel()
-            base = self.ensure_model()
-            self.check_cancel()
-            self.move_saved_tier(base)                       # #10016: a saved Qwen4 config that still names strata-q4-lite (no package holds it since 0.2.34) moves before anything reads it
-            self.check_cancel()
-            self.ensure_drafter(base)
-            base = self.fetch_missing_drafter(base)
-            self.say_mtp_offline(base)
+            if not self.minimax_pack:
+                base = self.ensure_model()
+                self.check_cancel()
+                self.move_saved_tier(base)                       # #10016: a saved Qwen4 config that still names strata-q4-lite (no package holds it since 0.2.34) moves before anything reads it
+                self.check_cancel()
+                self.ensure_drafter(base)
+                base = self.fetch_missing_drafter(base)
+                self.say_mtp_offline(base)
             self.check_cancel()
             self.check_saved_state_readable()
             self.emit("config", "Writing this launch's settings…")

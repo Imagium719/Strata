@@ -12,6 +12,10 @@ def _workers(value):
 
 def add_parser(sp):
     p = sp.add_parser("minimax-m2", help="plan or serve a local MiniMax M2.7 RP bundle (Linux CUDA)")
+    add_options(p)
+
+
+def add_options(p):
     p.add_argument("--model-path", type=Path, required=True, help="directory containing model.json and the .m2rp file")
     p.add_argument("--exe", type=Path, help="path to strata-minimax-m2 built with CMake")
     p.add_argument("--gpu", default="0", help="GPU numbers in PCI order, e.g. 0,1")
@@ -66,12 +70,19 @@ def add_parser(sp):
     mode.add_argument("--print-config", action="store_true", help="write Strata server JSON to stdout without starting")
 
 
-def config(a):
+def config(a, *, bundle=None):
     from serve import minimax_m2_kind as m2
-    root = a.model_path.resolve(strict=True)
-    info = json.loads((root / "model.json").read_text(encoding="utf-8"))
+    if bundle is None:
+        root = a.model_path.resolve(strict=True)
+        info = json.loads((root / "model.json").read_text(encoding="utf-8"))
+    else:
+        root, info = bundle
 
     def asset(name):
+        if not isinstance(name, str) or not name or Path(name).name != name or name in (".", ".."):
+            raise ValueError("expected a plain filename in model.json")
+        if bundle is not None:  # preview a remote bundle before downloading
+            return root / name
         path = (root / name).resolve(strict=True)
         if path.parent != root or not path.is_file():
             raise ValueError(f"expected a regular file inside the bundle for {name}")
@@ -81,7 +92,7 @@ def config(a):
     order = asset(info["order"])
     asset("tokenizer.json")
     asset("chat_template.jinja")
-    if model.suffix != ".m2rp" or model.stat().st_size != info["file_bytes"]:
+    if model.suffix != ".m2rp" or (bundle is None and model.stat().st_size != info["file_bytes"]):
         raise ValueError("expected a complete .m2rp file matching model.json")
     exe = a.exe or Path(__file__).resolve().parents[2] / "engine/build/m27/src/minimax_m2" / m2.EXE
     gpu = [int(i) for i in a.gpu.split(",")]
@@ -179,6 +190,8 @@ def config(a):
             raise ValueError("--file-prefetch needs --host-expert-mib and 0..256 experts")
         args.extend(["--file-prefetch", str(a.file_prefetch)])
     if a.vram_mib is not None:
+        if not 1 <= a.vram_mib <= 1048576:
+            raise ValueError("--vram-mib expects 1..1048576 MiB")
         args.extend(["--vram-mib", str(a.vram_mib)])
     for name, upper, default in (("mib", 1048576, 0), ("slots", 4096, 4), ("min-tokens", 65536, 0),
                                  ("min-free-mib", 1048576, 2560), ("rewind-keep", 65536, 0)):
@@ -195,7 +208,7 @@ def config(a):
     return {**({"slot_save_path": str(a.slot_save_path.resolve())} if a.slot_save_path else {}),
             **({"log": str(a.log.resolve())} if a.log else {}),
             "arch": m2.ARCH, "backend": "cuda", "model_name": info["name"], "tokenizer": str(root),
-            "exe": str(exe.resolve()), "args": args, "gpu": gpu,
+            "exe": str(exe.resolve()), "args": args, "gpu": gpu, "gpu_order": "as_given",
             "env": {"STRATA_MM2_PREFILL": "1", "STRATA_MM2_GROUP_ROWS": "8"},
             "reasoning_effort": "none" if a.thinking == "off" else "high",
             "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 40}}

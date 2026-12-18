@@ -341,6 +341,8 @@ QWEN_WINDOW_OTHER = 8
 
 def max_parallel(family: str | None, vendor: str | None = None) -> int:
     """The most slots the engine of this family really runs (one card)."""
+    if family == "minimax-m2":
+        return 8
     if family == "inkling-2-mini":
         return INKLING_MAX_PARALLEL
     if family in ("hy4-flash", "ling-3.2-air"):
@@ -451,6 +453,8 @@ def check_parallel(s: LaunchSettings, *, vram_gb: float | None, fitted: int | No
         out.append(Notice("error", f"{s.parallel} requests at once is outside what the engine can do (1 to {max_p}).",
                           f"Pick a number from 1 to {max_p}."))
         return out
+    if s.family == "minimax-m2":
+        return out  # the engine validates 1..8 and the prefill chunk together
     if s.family == "inkling-2-mini":
         return inkling_slots_notices(s, vram_gb=vram_gb, ram_gb=ram_gb, vendor=vendor)
     if s.family == "hy4-flash":
@@ -510,7 +514,7 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
     model.  Never an error: recommend, never force."""
     out: list[Notice] = []
     is_ling = s.family == "ling-3.2-air"
-    chose = [n for n, v in (("--thinking", s.thinking if s.family != QWEN4_FAMILY else None), ("--tier", s.tier if s.tier not in (None, "auto") else None), ("--vram-budget-gib", s.vram_budget),
+    chose = [n for n, v in (("--thinking", s.thinking if s.family not in (QWEN4_FAMILY, "minimax-m2") else None), ("--tier", s.tier if s.tier not in (None, "auto") else None), ("--vram-budget-gib", s.vram_budget),
                             ("--ram-budget-gib", s.ram_budget), ("--turbo-ssd", s.turbo_ssd or None)) if v]
     if not is_ling:
         if chose and s.family:
@@ -559,7 +563,7 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
     Qwen4-only flag (--ple) given to another model.  Never an error: recommend, never force."""
     out: list[Notice] = []
     if s.family != QWEN4_FAMILY:
-        chose4 = [n for n, v in (("--ple", s.ple), ("--effort", s.effort), ("--loop", s.loop if s.loop == "on" else None)) if v]
+        chose4 = [n for n, v in (("--ple", s.ple), ("--effort", s.effort if s.family != "minimax-m2" else None), ("--loop", s.loop if s.loop == "on" else None)) if v]
         if chose4 and s.family:
             out.append(Notice("warn", f"{', '.join(chose4)} {'is' if len(chose4) == 1 else 'are'} for Qwen4-35B-A3B only and {'is' if len(chose4) == 1 else 'are'} not used with this model.", ""))
         return out

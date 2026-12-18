@@ -132,11 +132,11 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g = p.add_argument_group("what to run")
     g.add_argument("--preset", metavar="NAME", help="start a saved preset (other flags change it for this start)")
     g.add_argument("--model", metavar="NAME", help="the model size, e.g. iq3_xxs, q2_0, ud-q4_k_xl (any case)")
-    g.add_argument("--family", metavar="NAME", help="the model family when a size is offered by several (qwen, swift, coder, ...)")
+    g.add_argument("--family", metavar="NAME", help="model family (qwen, swift, coder, ...). For a MiniMax M2.7 bundle use --family minimax-m2 --model-path DIR")
     g.add_argument("--dsv41-package", metavar="FILE", help=argparse.SUPPRESS)        # DeepSeek (no longer run): accepted, answered in plain words
     g.add_argument("--model-path", metavar="PATH", help="use model files you already have: a folder of shards, or one .gguf or .strata file (your own fine-tune, merge or quantization of a model Strata runs)")
     g.add_argument("--custom-label", metavar="NAME", help="with --model-path: the name your own build is listed under (default: the file's own name). It gets a run config of its own; the official build is never replaced and your files are never copied or deleted")
-    g.add_argument("--engine-path", metavar="FILE", help="hy4-flash: locally built Strata engine (default: build-local-h20/strata or build/strata)")
+    g.add_argument("--engine-path", metavar="FILE", help="locally built engine for hy4-flash or minimax-m2")
     g.add_argument("--pack-path", metavar="DIR", help="hy4-flash: prepared pack (default: pack beside the GGUF); missing packs are prepared locally")
     g.add_argument("--expert-vram", type=float, metavar="GiB", help="hy4-flash: resident GPU expert budget")
     g.add_argument("--resident-experts", action=argparse.BooleanOptionalAction, default=None,
@@ -333,7 +333,9 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
     if a.preset:
         s.name = s.name or a.preset
     if a.model_path:
-        s.model_path = str(Path(a.model_path).expanduser())
+        if not a.family and s.family == "minimax-m2" and "://" in str(a.model_path):
+            a.family = s.family
+        s.model_path = (a.model_path if "://" in str(a.model_path) else str(Path(a.model_path).expanduser()))
         if not a.model:
             s.family = s.model = None
             s.custom_id = s.custom_label = None
@@ -348,7 +350,9 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         # AngelSlim's Hy4-Flash GGUF builds are downloaded by the app (Models) or by setup.py; `strata launch` starts files that are already here
         raise ValueError(f"{hy4_gguf.canonical(a.model)} is a Hy4-Flash GGUF build: download it in the app (Models), or give its first file with "
                          f"--family hy4-flash --model-path <folder or {hy4_gguf.first_shard_name(hy4_gguf.canonical(a.model))}>. " + hy4_gguf.ENGINE_NOTE)
-    if a.model:
+    from strata_cli.launch import minimax
+    is_minimax = minimax.select(s, a)
+    if a.model and not is_minimax:
         if catalog is None:
             raise ValueError("The model list is not available in this Terminal; run it from the full Terminal install.")
         from strata_cli.launch import custom
@@ -527,7 +531,9 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
     notices: list[S.Notice] = []
     comp = catalog.computer()
     hw = comp.raw
-    if S.is_hy4_gguf(s):
+    if s.family == "minimax-m2":
+        pass  # Runner.check_own_files validated the bundle and applied its defaults.
+    elif S.is_hy4_gguf(s):
         from strata_control import hy4_flash
         asked_context = s.context
         hy4_flash.defaults(s, comp, catalog.src)
@@ -564,7 +570,7 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
     broken = _broken_nvidia_note(comp)
     if broken:
         notices.append(S.Notice("warn", broken, ""))
-    if s.family and s.model:
+    if s.family and s.model and s.family != "minimax-m2":
         if s.family == "inkling-2-mini" and s.model:
             if s.context is None:       # 128K, or the largest size that fits with one plain line saying so (owner, 2026-12-02)
                 dc = catalog.inkling_context(str(s.model), hw)
@@ -944,7 +950,7 @@ def running_launches() -> list[dict]:
 
 def _cfg_context(cfg: dict) -> int | None:
     args = [str(x) for x in cfg.get("args") or []]
-    flag = "--context" if cfg.get("arch") == "hy4-flash" else "--max-context"
+    flag = "--context" if cfg.get("arch") in ("hy4-flash", "minimax-m2") else "--max-context"
     if flag in args and args.index(flag) + 1 < len(args):
         try:
             return int(args[args.index(flag) + 1])
@@ -1047,7 +1053,8 @@ def run_launch(a: argparse.Namespace) -> int:
             rows = running_launches()
             if machine:
                 print(json.dumps({"schema_version": 1, "ok": True, "running": rows}))
-            elif not rows:
+                return 0
+            if not rows:
                 _say("Nothing from `strata launch` is running.")
             for r in rows:
                 _say(f"{r['name']}: {r['state']} at {r['url']}")
