@@ -624,7 +624,7 @@ def minimax_measure(engine: Path, base: dict, workload: dict, boot_timeout_s: fl
     """Measure the same complete MiniMax profile and GPU order as the HTTP worker."""
     from serve.server import child_env, engine_args
     from strata_control.tune_apply import apply_args_to_config, args_to_argv
-    from tools.calibrate import minimax_read_only
+    from strata_control.tune_args import minimax_read_only
 
     def measure(candidate):
         cfg = apply_args_to_config(base, args_to_argv(candidate.args))

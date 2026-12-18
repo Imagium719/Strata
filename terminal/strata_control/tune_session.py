@@ -553,7 +553,7 @@ class WorkerSession:
             cfg = json.loads(json.dumps(self.base))
             cfg["args"] = list(args)
             if cfg.get("arch") == "minimax-m2" and "--expert-profile-save" in args:
-                from tools.calibrate import minimax_read_only
+                from strata_control.tune_args import minimax_read_only
                 cfg["args"] = minimax_read_only(args, cfg.get("cwd"))
             cenv = dict(cfg.get("env") or {})
             for k, v in env.items():

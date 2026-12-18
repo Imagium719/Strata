@@ -299,6 +299,10 @@ class StartNeverAcquiresTests(unittest.TestCase):
 
 class CliServeIsOfflineTests(unittest.TestCase):
     def test_serve_plan_reaches_no_network_and_runs_no_program(self):
+        # lifeline captures the Popen class at import time for isinstance.
+        # Import it before replacing Popen, or later tuning tests inherit
+        # this test's recorder when running just these test files.
+        from serve import lifeline  # noqa: F401
         rec = _Recorder()
         with tempfile.TemporaryDirectory() as d:
             cfg = Path(d) / "strata-x.json"

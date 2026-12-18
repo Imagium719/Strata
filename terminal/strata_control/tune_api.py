@@ -273,7 +273,7 @@ def make_api_measure(*, python: Path | str, serve_dir: Path, config_path: Path, 
     base = json.loads(Path(config_path).read_text(encoding="utf-8"))
     mini = base.get("arch") == "minimax-m2"
     if mini:
-        from tools.calibrate import minimax_read_only
+        from strata_control.tune_args import minimax_read_only
         base["args"] = minimax_read_only(base["args"], base.get("cwd"))
 
     def measure(candidate) -> dict[str, float]:

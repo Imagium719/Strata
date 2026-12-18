@@ -53,6 +53,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))
 
+from strata_control.tune_args import arg_value, minimax_read_only, with_arg, worker_candidates
+
 MIN_GAIN = 0.03                    # a setting must beat the default by this much to be kept
 PCIE_FRACS = (0.0, 0.2, 0.35, 0.55, 0.75, 0.9, 1.0)   # 1.0: every miss over PCIe, the CPU pool gets no expert
 SPEC_MIN_PS = (0.3, 0.5, 0.7)
@@ -94,32 +96,6 @@ def _progress(callback, stage: str, completed: int, total: int):
 def chat_ids(tok, text: str) -> list[int]:
     return tok.encode(f"<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
                       parse_special=True)
-
-
-def arg_value(args: list[str], flag: str) -> str | None:
-    return args[args.index(flag) + 1] if flag in args and args.index(flag) + 1 < len(args) else None
-
-
-def with_arg(args: list[str], flag: str, value: str | None) -> list[str]:
-    """`args` with `flag value` set (replaced if present), or removed when value is None."""
-    out = list(args)
-    if flag in out:
-        i = out.index(flag)
-        del out[i:i + 2]
-    if value is not None:
-        out += [flag, value]
-    return out
-
-
-def worker_candidates(default: int, extra=()) -> list[int]:
-    """The engine's own count, and fewer: two thirds, a half and a quarter (at least 2), plus `extra` (the P-cores
-    minus one on a hybrid CPU, one socket's cores minus one on a 2-socket PC), without repeats.  Bench #780 #815
-    #707 #674: 4 beat 15 by 28.7% on 8P + 16E; 17-18 beat 35 by ~20% on 2-socket Xeons."""
-    c = [default]
-    for w in (round(default * 2 / 3), round(default / 2), round(default / 4), *extra):
-        if 2 <= w < default and w not in c:
-            c.append(w)
-    return c
 
 
 def host_worker_extras() -> list[int]:
@@ -323,17 +299,6 @@ def minimax_documents(tok, chat):
         size = max(0, n - len(ids))
         return ids[:at] + (body * (size // len(body) + 1))[:size] + ids[at:]
     return make
-
-
-def minimax_read_only(args, cwd=None):
-    """Never collect heat from the calibration prompts in a person's profile."""
-    target = arg_value(args, "--expert-profile-save")
-    if target is None:
-        return list(args)
-    out = with_arg(with_arg(args, "--expert-profile-save", None), "--expert-profile-save-every", None)
-    if (Path(cwd or ".") / target).is_file():
-        out = with_arg(out, "--expert-profile", target)
-    return out
 
 
 def measure_minimax(base_args, ids_list, start_engine, long_prompt, say=print, progress=None, cancel_event=None):

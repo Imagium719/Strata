@@ -274,7 +274,7 @@ def minimax_worker_choices() -> tuple[str | int, ...]:
     physical = cpu(allowed=allowed).get("physical")
     if not physical or physical <= 2:
         return ("auto",)
-    from tools.calibrate import worker_candidates
+    from strata_control.tune_args import worker_candidates
     candidates = worker_candidates(min(physical - 1, 256))
     return ("auto", *candidates)
 
