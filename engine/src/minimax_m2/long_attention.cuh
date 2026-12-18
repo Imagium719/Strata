@@ -19,10 +19,12 @@ __device__ __forceinline__ int decode_parts(const int* position) {
     return min(AttentionParts, (*position + Head) / Head);
 }
 
-template <Kv Mode, class Length>
+// When a whole decode context fits in AttentionParts tiles, each nonempty
+// block processes exactly one. Keep the per-head dot and softmax order.
+template <bool Single = false, Kv Mode, class Length>
 __global__ void attend_tiles(const float* __restrict__ q, KVView<Mode> cache, Length limit,
                              float* __restrict__ out, int base, float* __restrict__ partial) {
-    constexpr int W = HeadsPerKV;
+    constexpr int W = HeadsPerKV, Unroll = Single ? 8 : 4;
     const int j = threadIdx.x, row = blockIdx.y, group = blockIdx.x, start = group * Head;
     const int part = blockIdx.z, first = row * NumHeads + group * W;
     int parts = gridDim.z;
@@ -32,7 +34,8 @@ __global__ void attend_tiles(const float* __restrict__ q, KVView<Mode> cache, Le
     }
     const int length = length_of(limit) + row;
     const int tiles = (length + Head - 1) / Head;
-    const int begin = tiles * part / parts, end = tiles * (part + 1) / parts;
+    const int begin = Single ? part : tiles * part / parts;
+    const int end = Single ? part + 1 : tiles * (part + 1) / parts;
     __shared__ float query[W][Head], scores[W][Head], reduce[W][Head/32];
     float maximum[W], total[W], values[W];
 #pragma unroll
@@ -48,7 +51,7 @@ __global__ void attend_tiles(const float* __restrict__ q, KVView<Mode> cache, Le
         const int n = min(Head, length - lo);
         float dot[W]{};
         if (j < n) {
-#pragma unroll 4
+#pragma unroll Unroll
             for (int c = 0; c < Head; ++c) {
                 float key = cache.key(start + c, base + lo + j);
 #pragma unroll
@@ -68,10 +71,12 @@ __global__ void attend_tiles(const float* __restrict__ q, KVView<Mode> cache, Le
             float m = maximum[a];
 #pragma unroll
             for (int w = 0; w < Head/32; ++w) m = fmaxf(m, reduce[a][w]);
-            float factor = expf(maximum[a] - m);
+            if constexpr (!Single) {
+                float factor = expf(maximum[a] - m);
+                total[a] *= factor;
+                values[a] *= factor;
+            }
             maximum[a] = m;
-            total[a] *= factor;
-            values[a] *= factor;
             float weight = expf(dot[a] - m);
             scores[a][j] = weight;
             subtotal[a] = warp_reduce<false>(weight);
@@ -86,7 +91,7 @@ __global__ void attend_tiles(const float* __restrict__ q, KVView<Mode> cache, Le
         for (int a = 0; a < W; ++a)
 #pragma unroll
             for (int w = 0; w < Head/32; ++w) total[a] += reduce[a][w];
-#pragma unroll 4
+#pragma unroll Unroll
         for (int t = 0; t < n; ++t) {
             float value = cache.value(start + j, base + lo + t);
 #pragma unroll
@@ -95,7 +100,7 @@ __global__ void attend_tiles(const float* __restrict__ q, KVView<Mode> cache, Le
     }
 #pragma unroll
     for (int a = 0; a < W; ++a) {
-        if (parts == 1) {
+        if (!Single && parts == 1) {
             out[(first + a)*Head + j] = values[a] / total[a];
         } else {
             float* dst = partial + ((first + a)*parts + part)*(Head+2);

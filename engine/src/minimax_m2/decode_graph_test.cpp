@@ -46,9 +46,9 @@ template <class T> T* alloc(size_t n) {
     return p;
 }
 
-void test_attention(cudaStream_t stream, Kv mode, bool split) {
+void test_attention(cudaStream_t stream, Kv mode, bool split, int stride = ChatLimit) {
     const int limit = short_decode_limit(mode, split);
-    const auto words = kv_words(ChatLimit, mode);
+    const auto words = kv_words(stride, mode);
     auto ref = alloc<half>(words), got = alloc<half>(words);
     check(cudaMemset(ref, 0x19, words * sizeof(half)));
     check(cudaMemset(got, 0x19, words * sizeof(half)));
@@ -60,15 +60,16 @@ void test_attention(cudaStream_t stream, Kv mode, bool split) {
     strata::core::CapturedGraph graphs[2];
     std::string error;
     // Non-monotone positions also exercise a shorter conversation after a long one.
-    for (int i : {0, 127, limit-1, limit, limit+1, 639, 640, 8191, 8192, ChatLimit-1, 1896, 11}) {
+    for (int i : {0, 127, limit-1, limit, limit+1, 639, 640, 8191, 8192, stride-1, 1896, 11}) {
+        if (i >= stride) continue;
         for (auto& value : input) value = std::uniform_real_distribution<float>(-1, 1)(rng);
         check(cudaMemcpy(x, input.data(), input.size()*sizeof(float), cudaMemcpyHostToDevice));
         check(cudaMemcpy(pos, &i, sizeof(i), cudaMemcpyHostToDevice));
-        attention(x, x+Q, x+Q+KV, ref, i, a, stream, 1, 0, ChatLimit, scratch, {}, mode, false, split, rotated);
+        attention(x, x+Q, x+Q+KV, ref, i, a, stream, 1, 0, stride, scratch, {}, mode, false, split, rotated);
         auto& graph = graphs[i >= limit];
         if (!graph.valid()) {
             if (!graph.begin(stream, error)) throw std::runtime_error(error);
-            decode_attention(x, x+Q, x+Q+KV, got, pos, b, stream, ChatLimit, scratch, mode, limit, i >= limit, rotated);
+            decode_attention(x, x+Q, x+Q+KV, got, pos, b, stream, stride, scratch, mode, limit, i >= limit, rotated);
             if (!graph.end(stream, error)) throw std::runtime_error(error);
         }
         if (!graph.launch(stream, error)) throw std::runtime_error(error);
@@ -245,5 +246,6 @@ int main() {
 #endif
     for (Kv mode : {Kv::F16, Kv::Q8, Kv::Q4, Kv::K8V4})
         for (bool split : {false, true}) test_attention(stream, mode, split);
+    for (Kv mode : {Kv::Q8, Kv::Q4, Kv::K8V4}) test_attention(stream, mode, true, ShortContext);
     check(cudaStreamDestroy(stream));
 }

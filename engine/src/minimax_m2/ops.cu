@@ -135,7 +135,11 @@ void decode(const float* q, KVView<Mode> cache, const int* position, float* y, c
         gqa<<<Q / Head, Threads, short_limit * sizeof(float), stream>>>(q, cache, position, y, 0);
         return;
     }
-    attend_tiles<<<dim3(KV / Head, 1, AttentionParts), Head, 0, stream>>>(q, cache, position, y, 0, scratch);
+    const dim3 grid(KV / Head, 1, AttentionParts);
+    if (Mode != Kv::F16 && cache.stride <= AttentionParts * Head)
+        attend_tiles<true><<<grid, Head, 0, stream>>>(q, cache, position, y, 0, scratch);
+    else
+        attend_tiles<<<grid, Head, 0, stream>>>(q, cache, position, y, 0, scratch);
     merge_tiles<<<NumHeads, Head, 0, stream>>>(scratch, position, y);
 }
 template <Kv Mode, class Position, class Run>

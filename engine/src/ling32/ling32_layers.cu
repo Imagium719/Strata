@@ -1017,6 +1017,39 @@ __global__ void mla_out_kernel(const float* __restrict__ ctx, const uint16_t* __
 // One warp per token.  score = sigmoid(logit [+ add_bias]) + sel_bias; group score = sum of the top 2 scores of its group; the top `topk_group` groups
 // stay; the `top_n` best masked scores are returned best first (ties: lower id first).  The weights (do_w) are the UNBIASED sigmoid of the chosen
 // ones, / (sum + 1e-20) * scale.  top_n = top_k for the router, a longer list for the lookahead ranking.
+#if defined(STRATA_MM2_IQ_PREFILL)
+
+// For MiniMax, every expert is a candidate. Use the parallel ALF-LB
+// ranking directly. The lower expert ID wins exact ties, and the correction
+// bias changes selection only. Keep the original normalization order.
+__global__ void alflb_single_group_kernel(const float* logits, const float* bias, int* ids, float* weights) {
+    constexpr int E = 256, K = 8;
+    const int e = threadIdx.x;
+    __shared__ float sig[E], scores[E];
+    __shared__ int chosen[K];
+    float p = sigmoidf(logits[e] + 0.0f);
+    sig[e] = p;
+    float v = p + bias[e];
+    // Exclude NaNs from ranking just like the comparison-based selector.
+    v = v > -FLT_MAX ? v : -FLT_MAX;
+    scores[e] = v;
+    __syncthreads();
+    int rank = 0;
+#pragma unroll
+    for (int i = 0; i < E; ++i)
+        rank += scores[i] > v || (scores[i] == v && i < e);
+    if (rank < K) chosen[rank] = e;
+    __syncthreads();
+    if (e < K) {
+        ids[e] = chosen[e];
+        float total = 0.0f;
+#pragma unroll
+        for (int i = 0; i < K; ++i) total += sig[chosen[i]];
+        weights[e] = sig[chosen[e]] * (1.f / (total + 1e-20f));
+    }
+}
+#endif
+
 // The same routing as alflb_kernel (same arithmetic, same tie-breaking: higher score first, then the lower expert id), one block of 256 threads per token instead of one warp:
 // the group scores in parallel (a warp per group), the selected groups' experts compacted, and the top-n by RANK (an expert's rank = how many candidates beat it) instead of n argmax rounds.
 __global__ void __launch_bounds__(256) alflb_par_kernel(const float* __restrict__ logits, const float* __restrict__ add_bias, const float* __restrict__ sel_bias, int E, int n_group, int topk_group,
@@ -1794,6 +1827,13 @@ int g_alflb_look = alflb_look_default();
 
 void alflb_route(const float* logits, const float* add_bias, const float* sel_bias, int E, int n_group, int topk_group, int top_n, float scale, bool weights, int* out_idx,
                  float* out_w, int N, cudaStream_t s) {
+#if defined(STRATA_MM2_IQ_PREFILL)
+    if (N == 1 && E == 256 && n_group == 1 && topk_group == 1 && top_n == 8 &&
+        weights && !add_bias && scale == 1.f && !g_alflb_ref) {
+        alflb_single_group_kernel<<<1, 256, 0, s>>>(logits, sel_bias, out_idx, out_w);
+        return;
+    }
+#endif
     const int ncand = topk_group * (E / n_group);
     // the shape of Ling-3.2-Air, verified bit-identical to the one-warp kernel (other shapes use the reference kernel): the router's top 8 and the lookahead lists (top_n up to 64: 32 ranked experts) with up
     // to 4 selected groups.  Measured on an RTX 3060: the 32-expert lookahead route 34.6 -> 19.6 us per layer; with all 8 groups selectable (512 candidates) the rank loop is slower than the warp kernel
