@@ -47,7 +47,7 @@ struct Reference {
     std::vector<float> key, value;
     explicit Reference(Kv format) : mode(format), kbytes(mode == Kv::Q4 ? 512 : 1024),
         packed(kv_words(Stride, mode)), key(Steps*KV), value(Steps*KV) {
-        std::memset(packed.data(), 0x55, packed.size()*sizeof(half));
+        std::memset(static_cast<void*>(packed.data()), 0x55, packed.size()*sizeof(half));
     }
 
     void append(int t, bool v, const float* input) {

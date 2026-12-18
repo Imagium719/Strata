@@ -14,6 +14,7 @@
 #include "residency.hpp"
 #include "routes.hpp"
 #include "sampler.hpp"
+#include "sessions.hpp"
 #include "trial_map.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -233,6 +234,8 @@ struct Model {
     bool decode_graph = false, resident_graph = false;
     Kv mode = Kv::F16;
     int kv_resident = 0;
+    SessionConfig session_config;
+    std::unique_ptr<Sessions> sessions;
     bool balance_layers = false, fast_attention = false, fast_experts = false, split_decode = false;
     int count_experts = Experts;
 #ifdef MM2_EXPERT_OFFSETS
@@ -318,6 +321,7 @@ void Model::load(const std::string& path, bool plan) {
     count_experts = int(count_field->num());
     const uint64_t ne = count_experts;
     std::vector<std::string> suffixes{"_exps.weight"};
+    require(!session_config.files || mixed, "session files require a single M2 RP pack");
     require(!cpu_workers || mixed, "CPU decode requires an M2 RP pack");
     if (mixed) {
         for (int j = 1; j <= BatchMoe::MaxGroups - 2; ++j) {
@@ -757,6 +761,17 @@ void Model::load(const std::string& path, bool plan) {
                                 cudaMemcpyHostToDevice, s));
             GPU(cudaStreamSynchronize(s));
         }
+    }
+    if (session_config.enabled()) {
+        Sessions::Planes planes;
+        for (int i = 0; i < Layers; ++i) planes[i] = layers[i].kv;
+        std::vector<strata::core::SessionModelFile> files{{"model", path}};
+        if (!cache_order.empty()) files.push_back({"priority", cache_order});
+        std::ostringstream settings;
+        settings << MM2_BUILD_ARCH << ' ' << fast_attention << fast_projections << fast_experts << split_decode
+                 << ' ' << cpu_workers << ' ' << cpu_limit << ' ' << cpu_percent << ' ' << cpu_prefill
+                 << ' ' << auto_cpu << ' ' << pcie_fraction;
+        sessions = std::make_unique<Sessions>(session_config, stride, mode, planes, available, files, settings.str());
     }
     std::cerr << "Loaded " << double(copied) / GiB << " GiB in "
               << std::chrono::duration<double>(Clock::now() - start).count() << " s\n";
@@ -1212,6 +1227,18 @@ int main(int argc, char** argv) try {
             model.cache_order = value();
         } else if (arg == "--balance-layers") {
             model.balance_layers = true;
+        } else if (arg == "--conversation-cache-mib") {
+            model.session_config.budget = MiB*number(value(), 0, 1048576);
+        } else if (arg == "--conversation-cache-slots") {
+            model.session_config.slots = number(value(), 0, 4096);
+        } else if (arg == "--conversation-cache-min-tokens") {
+            model.session_config.min_tokens = number(value(), 0, ChatLimit);
+        } else if (arg == "--conversation-cache-min-free-mib") {
+            model.session_config.min_free = MiB*number(value(), 0, 1048576);
+        } else if (arg == "--conversation-cache-rewind-keep") {
+            model.session_config.rewind = number(value(), 0, ChatLimit);
+        } else if (arg == "--session-files") {
+            model.session_config.files = true;
         } else if (arg == "--kv-resident") {
             model.kv_resident = number(value(), 1, ChatLimit);
         } else if (arg == "--kv8") {
@@ -1306,6 +1333,7 @@ int main(int argc, char** argv) try {
             "--capture-pipeline requires --capture-context covering the pool and a batch up to 256");
     // Keep all layers' KV live so every chunk can pass to the next card immediately.
     if (model.capture_pipeline) model.stride = model.capture_context;
+    require(!model.session_config.enabled() || serve || plan, "conversation cache requires --serve or --plan");
     require(!model.kv_resident || (!model.capture_context && !model.study_lanes), "streamed KV requires one active prefill");
     require(!(model.mode != Kv::F16 || model.fast_attention || model.fast_experts || model.split_decode) || !model.capture_context,
             "use the reference attention, experts and FP16 KV to capture calibration inputs");

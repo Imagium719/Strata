@@ -37,6 +37,12 @@ def add_parser(sp):
                    help="cap CPU work at this percentage of missing expert bytes per layer (1..100)")
     p.add_argument("--cpu-expert-kib", type=int, metavar="MAX",
                    help="only compute missing experts up to this many KiB on CPU")
+    p.add_argument("--conversation-cache-mib", type=int, default=0, help="RAM budget for inactive conversations")
+    p.add_argument("--conversation-cache-slots", type=int, default=4)
+    p.add_argument("--conversation-cache-min-tokens", type=int, default=0)
+    p.add_argument("--conversation-cache-min-free-mib", type=int, default=2560)
+    p.add_argument("--conversation-cache-rewind-keep", type=int, default=0)
+    p.add_argument("--slot-save-path", type=Path, help="private directory for /slots/0 file save and restore")
     p.add_argument("--log", type=Path, help="append native engine output and placement counters to this file")
     p.add_argument("--port", type=int, default=8095)
     p.add_argument("--thinking", choices=("on", "off"), default="on")
@@ -111,7 +117,18 @@ def config(a):
         args.extend(["--prefill-pipe", str(a.prefill_pipe)])
     if a.vram_mib is not None:
         args.extend(["--vram-mib", str(a.vram_mib)])
-    return {**({"log": str(a.log.resolve())} if a.log else {}),
+    for name, upper, default in (("mib", 1048576, 0), ("slots", 4096, 4), ("min-tokens", 65536, 0),
+                                 ("min-free-mib", 1048576, 2560), ("rewind-keep", 65536, 0)):
+        flag = "conversation-cache-" + name
+        value = getattr(a, flag.replace("-", "_"))
+        if not 0 <= value <= upper:
+            raise ValueError(f"--{flag} expects 0..{upper}")
+        if value != default:
+            args.extend(["--" + flag, str(value)])
+    if a.slot_save_path:
+        args.append("--session-files")
+    return {**({"slot_save_path": str(a.slot_save_path.resolve())} if a.slot_save_path else {}),
+            **({"log": str(a.log.resolve())} if a.log else {}),
             "arch": m2.ARCH, "backend": "cuda", "model_name": info["name"], "tokenizer": str(root),
             "exe": str(exe.resolve()), "args": args, "gpu": gpu,
             "env": {"STRATA_MM2_PREFILL": "1", "STRATA_MM2_GROUP_ROWS": "8"},

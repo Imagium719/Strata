@@ -62,17 +62,23 @@ void chat_loop(Model& model, bool serve) {
                   << " vocab=" << Sampler::TokenCount << " chunk=" << model.capacity
                   << " session_reuse=1 images=0 spec=off\nREADY " << model.stride << " stop" << std::endl;
     } else std::cout << "READY" << std::endl;
-    std::vector<int> cached;
+    History history;
+    auto& cached = history.ids;
     std::vector<float> scores(Vocab);
     // Decoding one token and prefilling a full chunk can round differently.
     // Keep the last prompt's unmodified logits for an identical retry. Sampling
     // penalties mutate scores in place, so they must never touch this copy.
-    std::vector<float> prompt_scores;
-    int prompt_length = 0;
+    auto& prompt_scores = history.prompt_scores;
+    auto& prompt_length = history.prompt_length;
     for (std::string line;;) {
         if (serve) {
             if (!in.next(line) || line == "QUIT") break;
         } else if (!std::getline(std::cin, line) || line == "quit") break;
+        if (serve && (line.starts_with("SAVE ") || line.starts_with("RESTORE "))) {
+            if (model.sessions) model.sessions->command(line, history, std::cout);
+            else std::cout << "SERR invalid 0 session files disabled" << std::endl;
+            continue;
+        }
         ChatRequest q;
         try {
             q.parse(line, serve, model.stride);
@@ -81,6 +87,7 @@ void chat_loop(Model& model, bool serve) {
             std::cout << "ERR " << ex.what() << std::endl;
             continue;
         }
+        if (serve && model.sessions) model.sessions->select(q.ids, history);
         int n = int(q.ids.size()), start = 0;
         if (q.reuse)
             while (start < n-1 && start < int(cached.size()) && cached[start] == q.ids[start]) ++start;

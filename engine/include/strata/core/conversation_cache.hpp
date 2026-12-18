@@ -451,6 +451,20 @@ public:
         return false;
     }
 
+    // Pure causal attention can truncate a snapshot at any token. Recurrent
+    // engines must keep using best(), which requires a matching checkpoint.
+    Match best_attention_prefix(const std::vector<int32_t>& prompt) const {
+        Match best;
+        for (size_t i = entries_.size(); i-- > 0;) {
+            const auto& e = entries_[i];
+            if (e.cvec || !e.live.imgs.empty() || !e.live.gdn.empty() || !e.live.ple.empty()) continue;
+            auto end = std::mismatch(prompt.begin(), prompt.end(), e.live.ids.begin(), e.live.ids.end()).first;
+            const int64_t n = end - prompt.begin();
+            if (n > best.tokens) best = {i, n, true, serials_[i]};
+        }
+        return best;
+    }
+
     SavedConversation take(size_t index) {
         SavedConversation out = std::move(entries_.at(index));
         bytes_ -= out.bytes();
