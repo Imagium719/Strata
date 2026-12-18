@@ -26,6 +26,7 @@ void replay(Model& model) {
             match += greedy.next(scores, prompt) == expected;
         };
         check(target.front());
+        CpuExperts::DecodeHost host(model.cpu_experts.get());
         const auto decode = Clock::now();
         for (int i = 0; i < steps; ++i) {
             if (model.device_greedy)
