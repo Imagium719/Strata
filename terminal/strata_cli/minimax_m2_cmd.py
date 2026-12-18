@@ -18,6 +18,8 @@ def add_parser(sp):
     p.add_argument("--context", type=int, help="total context in tokens (default from bundle)")
     p.add_argument("--kv", choices=("f16", "q8_0", "int8", "q4_0", "k8v4"), default="q8_0",
                    help="KV cache format (default q8_0)")
+    p.add_argument("--kv-resident", type=int, metavar="TOKENS",
+                   help="VRAM budget for KV in equivalent tokens. Stream whole layers beyond it from RAM")
     p.add_argument("--prefill-batch", type=int, default=1024, help="tokens per prompt chunk")
     p.add_argument("--vram-mib", type=int, help="optional per-card VRAM cap")
     p.add_argument("--decode-graph", action="store_true",
@@ -75,6 +77,10 @@ def config(a):
     if a.kv not in ("q8_0", "int8"):
         i = args.index("--kv8")
         args[i:i+1] = ["--kv", a.kv]
+    if a.kv_resident is not None:
+        if not 1 <= a.kv_resident <= ctx:
+            raise ValueError("--kv-resident must fit the context")
+        args.extend(["--kv-resident", str(a.kv_resident)])
     if a.decode_graph:
         args.append("--decode-graph")
     if a.cpu_experts is not None:

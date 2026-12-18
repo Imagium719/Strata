@@ -8,6 +8,7 @@
 #include "expert_offsets.hpp"
 #endif
 #include "layer_split.hpp"
+#include "kv_storage.hpp"
 #include "ling32_kernels.hpp"
 #include "ops.hpp"
 #include "residency.hpp"
@@ -107,7 +108,7 @@ struct Layer {
     bool fully_resident = true;
     std::vector<ExpertGroup> groups;
     std::vector<BatchMoe::Range> ranges;
-    half* kv = nullptr;
+    KvStorage kv;
 #ifdef MM2_EXPERT_OFFSETS
     half* offsets = nullptr;
 #endif
@@ -134,6 +135,7 @@ struct Card {
     BatchMoe moe;
     DecodeGraph graph;
     StageSchedule schedule;
+    KvPlacement placement;
     std::unique_ptr<CpuExperts> prompt_cpu;
     Counters stats;
     std::vector<int> selected;
@@ -154,8 +156,7 @@ struct Card {
     int *positions, *ids, *indices, *tokens, *groups;
     unsigned long long* pointers;
     unsigned long long host_pointers[Top];
-    void init(int id, int count, size_t biggest, int capacity, int stride, bool output,
-              Kv mode, bool fast_experts) {
+    void init(int id, size_t biggest, int capacity, int stride, bool output, Kv mode, bool fast_experts) {
         GPU(cudaSetDevice(id));
         cudaDeviceProp prop{};
         GPU(cudaGetDeviceProperties(&prop, id));
@@ -199,7 +200,6 @@ struct Card {
             prefill_work = prefill_work.first(prefill_work.size() - storage.size());
         }
         GPU(cudaStreamSynchronize(nullptr));
-        fixed += size_t(count) * kv_words(stride, mode) * sizeof(half);
     }
 };
 
@@ -232,6 +232,7 @@ struct Model {
     std::unique_ptr<CpuExperts> cpu_experts;
     bool decode_graph = false, resident_graph = false;
     Kv mode = Kv::F16;
+    int kv_resident = 0;
     bool balance_layers = false, fast_attention = false, fast_experts = false, split_decode = false;
     int count_experts = Experts;
 #ifdef MM2_EXPERT_OFFSETS
@@ -469,12 +470,11 @@ void Model::load(const std::string& path, bool plan) {
     // A dedicated input-only worker allocates all its workspaces at startup.
     // Leave the larger interactive budget in place for other modes and clients.
     const size_t Reserve = capture_pipeline ? 192 * MiB : (448 - std::min(capacity, 256) * 96 / 256) * MiB;
-    size_t host = 0;
+    size_t host = 0, host_kv = 0;
     std::vector<size_t> budgets(n_cards);
     for (int d = 0; d < n_cards; d++) {
         Card& c = cards[d];
-        c.init(d, balance_layers ? 0 : cuts[d + 1] - cuts[d], biggest, capacity, stride, d + 1 == n_cards,
-               mode, fast_experts);
+        c.init(d, biggest, capacity, stride, d + 1 == n_cards, mode, fast_experts);
         if (decode_graph)
             c.graph.init({c.ids, c.indices, c.tokens, c.norm, c.weights, c.parts, c.tmp, c.staging, c.quant,
                           c.scratch, biggest});
@@ -507,8 +507,10 @@ void Model::load(const std::string& path, bool plan) {
         require(room > c.fixed + Reserve, "not enough GPU memory for dense tensors");
         budgets[d] = room - c.fixed - Reserve;
     }
+    const size_t kv_bytes = kv_words(stride, mode) * sizeof(half);
+    const size_t kv_estimate = kv_words(kv_resident ? std::min(stride, kv_resident) : stride, mode) * sizeof(half);
     if (balance_layers) {
-        for (auto& l : footprint) l.mandatory += kv_words(stride, mode) * sizeof(half);
+        for (auto& l : footprint) l.mandatory += kv_estimate;
         auto split = split_by_bytes(footprint, budgets);
         std::copy(split.begin(), split.end(), cuts.begin());
         for (int d = 0; d < n_cards; ++d) {
@@ -522,6 +524,19 @@ void Model::load(const std::string& path, bool plan) {
     }
     for (int d = 0; d < n_cards; ++d) {
         Card& c = cards[d];
+        int layers_here = cuts[d+1]-cuts[d];
+        c.placement = KvPlacement::plan(layers_here, stride, kv_resident);
+        // Undo the fractional estimate once the actual number of layers is
+        // known. Count the shared streaming slot exactly once.
+        const size_t planned = balance_layers ? layers_here*kv_estimate : 0;
+        const size_t actual = c.placement.slots*kv_bytes;
+        require(budgets[d]+planned >= actual, "not enough GPU memory for KV");
+        budgets[d] = budgets[d]+planned-actual;
+        c.fixed = c.fixed-planned+actual;
+        host_kv += c.placement.streamed*kv_bytes;
+        if (c.placement.streamed)
+            std::cerr << "kv_stream gpu=" << d << " slots=" << c.placement.slots
+                      << " host_layers=" << c.placement.streamed << " host_bytes=" << c.placement.streamed*kv_bytes << "\n";
         size_t room = budgets[d];
         auto admit = [&](ExpertGroup& group, int id) {
             auto bytes = group.layout.bytes;
@@ -567,7 +582,7 @@ void Model::load(const std::string& path, bool plan) {
             std::cerr << "expert_plan gpu=" << d << " first=" << cuts[d] << " end=" << cuts[d + 1]
                       << " budget=" << budgets[d] << " bytes=" << c.gpu_bytes << " slots=" << c.slots << "\n";
     }
-    const auto free_host = available(), minimum = host + Readers * ReadSize + 4 * GiB;
+    const auto free_host = available(), minimum = host + host_kv + Readers * ReadSize + 4 * GiB;
     std::cerr << "Need " << double(host) / GiB << " GiB for host experts, available " << double(free_host) / GiB
               << " GiB\n";
     if (plan) {
@@ -599,9 +614,18 @@ void Model::load(const std::string& path, bool plan) {
         require(!capture_context || size_t(count) * stride >= size_t(capture_context),
                 "capture context exceeds the KV space on a card");
         half* shared = capture_context ? c.allocate<half>(layer_kv * count) : nullptr;
+        half* stage = c.placement.streamed ? c.allocate<half>(layer_kv) : nullptr;
         for (int i = cuts[d]; i < cuts[d + 1]; ++i) {
             auto& l = layers[i];
-            l.kv = shared ? shared + (i - cuts[d]) * layer_kv : c.allocate<half>(layer_kv);
+            l.kv.card = d;
+            l.kv.stream = c.stream;
+            if (i >= cuts[d+1] - c.placement.streamed) {
+                l.kv.device = stage;
+                require(available() > kv_bytes + 3 * GiB, "low RAM before pinning KV");
+                GPU(cudaMallocHost(&l.kv.host, kv_bytes));
+            } else {
+                l.kv.device = shared ? shared + (i - cuts[d]) * layer_kv : c.allocate<half>(layer_kv);
+            }
 #ifdef MM2_EXPERT_OFFSETS
             if (!offsets.empty()) {
                 l.offsets = c.allocate<half>(OffsetElements);
@@ -777,6 +801,9 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
     }
     for (int i = first; i < last; i++) {
         Layer& l = layers[i];
+        // The graph captures the slot address, not the current sequence length.
+        const int base = req ? req->base : 0;
+        l.kv.fetch(mode, stride, base, pos);
         auto project = [&] {
             auto rms = [&](float* in, const char* name, float* out, int width) {
                 K::native_qsa_rms_norm_weighted(in, l.f32(name), out, width, rows, 1e-6f, s);
@@ -795,7 +822,7 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
                 const char* value = std::getenv("STRATA_MM2_GQA");
                 return value && !std::strcmp(value, "1");
             }();
-            half* kv = window ? layers[cuts[d]].kv + size_t(i - first) * kv_words(window, mode) : l.kv;
+            half* kv = window ? layers[cuts[d]].kv.device + size_t(i - first) * kv_words(window, mode) : l.kv.device;
             if (graph)
                 decode_attention(c.q, c.k, c.v, kv, c.positions, c.att, s, stride, c.attention_scratch,
                                  mode, short_limit, tiled, c.rotated_q);
@@ -817,6 +844,7 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
         // consume the router output on device without the host scheduling misses.
         if (graph && resident_graph && l.fully_resident && count_experts == Experts && trace.empty()) {
             c.graph.run_resident(i, tiled, l.ranges, s, project, [&] { residual(c.x, c.tmp, s, 1); });
+            l.kv.commit(mode, stride, base + pos, rows);
             continue;
         }
         int* selected = c.selected.data();
@@ -831,6 +859,7 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
                 GPU(cudaMemcpyAsync(c.gates.data(), c.weights, rows * Top * sizeof(float), cudaMemcpyDeviceToHost, s));
             GPU(cudaStreamSynchronize(s));
         }
+        l.kv.commit(mode, stride, base + pos, rows);
         if (count_experts < Experts)
             for (int k = 0; k < rows * Top; ++k)
                 require(selected[k] >= 0 && selected[k] < count_experts, "router selected padded row");
@@ -1130,7 +1159,7 @@ int main(int argc, char** argv) try {
     // This affects only this standalone process. Honor an external override.
     require(setenv("STRATA_KQ_SPLIT", "1", 0) == 0, "cannot select K-quant kernels");
     require(argc >= 3, "usage: strata-minimax-m2 --serve --model MODEL | MODEL --plan | --study [--kv-pool N] [--study-lanes N] [--capture-context N] [--capture-pipeline] | --chat [--context N] | N_NEW [--batch 1..1024] "
-                       "[--cpu-experts WORKERS|auto] [--pcie-frac FRAC|auto] [--cpu-prefill 1..8] [--prefill-pipe auto|RATIO] [--cpu-expert-kib MAX] [--cpu-expert-pct PERCENT] [--adaptive] [--rp-cache] [--vram-mib N] [--balance-layers] [--kv f16|q8_0|q4_0|k8v4] [--cache-order FILE] [--compare] "
+                       "[--cpu-experts WORKERS|auto] [--pcie-frac FRAC|auto] [--cpu-prefill 1..8] [--prefill-pipe auto|RATIO] [--cpu-expert-kib MAX] [--cpu-expert-pct PERCENT] [--adaptive] [--rp-cache] [--vram-mib N] [--balance-layers] [--kv f16|q8_0|q4_0|k8v4] [--kv-resident TOKENS] [--cache-order FILE] [--compare] "
                        "[--fast-projections] [--fast-attention] [--fast-experts] [--split-decode] [--decode-graph] [--route-stats NEW.csv] "
 #ifdef MM2_EXPERT_OFFSETS
                        "[--expert-offsets FILE] "
@@ -1183,6 +1212,8 @@ int main(int argc, char** argv) try {
             model.cache_order = value();
         } else if (arg == "--balance-layers") {
             model.balance_layers = true;
+        } else if (arg == "--kv-resident") {
+            model.kv_resident = number(value(), 1, ChatLimit);
         } else if (arg == "--kv8") {
             model.mode = Kv::Q8;
         } else if (arg == "--kv") {
@@ -1275,6 +1306,7 @@ int main(int argc, char** argv) try {
             "--capture-pipeline requires --capture-context covering the pool and a batch up to 256");
     // Keep all layers' KV live so every chunk can pass to the next card immediately.
     if (model.capture_pipeline) model.stride = model.capture_context;
+    require(!model.kv_resident || (!model.capture_context && !model.study_lanes), "streamed KV requires one active prefill");
     require(!(model.mode != Kv::F16 || model.fast_attention || model.fast_experts || model.split_decode) || !model.capture_context,
             "use the reference attention, experts and FP16 KV to capture calibration inputs");
     if (model.split_decode) std::cerr << "Split decode attention beyond " << short_decode_limit(model.mode, true) << " positions\n";
