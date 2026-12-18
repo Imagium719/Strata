@@ -12,9 +12,10 @@ import os
 import re
 import tempfile
 import urllib.parse
-import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+
+from strata_control import netpolicy
 
 FAMILY = "minimax-m2"
 MODEL = "m2.7"
@@ -51,7 +52,9 @@ def matches(path: str) -> bool:
 
 
 def _get(url: str, limit: int) -> bytes:
-    with urllib.request.urlopen(url, timeout=30) as response:
+    # Only a managed install has a download directory. Local starts read
+    # files directly and never ask for a manifest over the network.
+    with netpolicy.open_url(netpolicy.urlopen, url) as response:
         if not response.geturl().startswith("https://"):
             raise ValueError("MiniMax assets need HTTPS")
         data = response.read(limit + 1)

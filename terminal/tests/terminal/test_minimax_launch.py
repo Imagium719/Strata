@@ -211,6 +211,22 @@ class MiniMaxLaunch(unittest.TestCase):
         self.assertNotIn("--batch", saved["args"])
         self.assertEqual(store.load(store.save(s).name).family, bundles.FAMILY)
 
+    def test_only_a_managed_url_fetches_a_manifest(self):
+        with mock.patch.object(bundles.netpolicy, "open_url") as fetch:
+            self.assertIsNone(bundles.read(str(self.root)).url)
+            with self.assertRaises(ValueError):
+                bundles.read(URL)
+            fetch.assert_not_called()
+            response = fetch.return_value.__enter__.return_value
+            response.geturl.return_value = URL
+            response.read.return_value = json.dumps(self.meta).encode()
+            self.assertEqual(bundles.read(URL, self.root).url, URL)
+            fetch.assert_called_once_with(bundles.netpolicy.urlopen, URL)
+            response.read.assert_called_once_with((1 << 20) + 1)
+            response.geturl.return_value = "http://example.invalid/rp/model.json"
+            with self.assertRaisesRegex(ValueError, "HTTPS"):
+                bundles.read(URL, self.root)
+
     def test_download_data_only_verify_and_reuse(self):
         def fetch(url, limit):
             if url == URL:
