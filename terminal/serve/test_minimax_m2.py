@@ -36,6 +36,31 @@ class MiniMax(unittest.TestCase):
             self.assertIn("--prefill-batch", args)
             self.assertNotIn("--batch", args)
             self.assertIsNone(server.mtp_retry_args(cfg, cfg["exe"]))
+            self.assertNotIn("--cpu-experts", args)
+            self.assertNotIn("--decode-graph", args)
+            self.assertIn("--adaptive", args)
+            self.assertIn("--rp-cache", args)
+            fixed = parser.parse_args(["minimax-m2", "--model-path", folder, "--gpu", "4,5",
+                                       "--fixed-expert-cache", "--decode-graph", "--cpu-experts", "3"])
+            fixed_args = [v for v in args if v not in ("--adaptive", "--rp-cache")]
+            self.assertEqual(server.engine_args(launcher.config(fixed)),
+                             fixed_args + ["--decode-graph", "--cpu-experts", "3"])
+            a = parser.parse_args(["minimax-m2", "--model-path", folder, "--gpu", "4,5", "--decode-graph"])
+            self.assertEqual(server.engine_args(launcher.config(a)), args + ["--decode-graph"])
+            a.cpu_expert_kib = 1024
+            with self.assertRaises(ValueError):
+                launcher.config(a)
+            a.cpu_experts = 0
+            with self.assertRaises(ValueError):
+                launcher.config(a)
+            a.cpu_experts = 7
+            self.assertEqual(server.engine_args(launcher.config(a))[-4:],
+                             ["--cpu-experts", "7", "--cpu-expert-kib", "1024"])
+            a.cpu_expert_pct = 101
+            with self.assertRaises(ValueError):
+                launcher.config(a)
+            a.cpu_expert_pct = 45
+            self.assertEqual(server.engine_args(launcher.config(a))[-2:], ["--cpu-expert-pct", "45"])
             a.gpu = "2,2"
             with self.assertRaises(ValueError):
                 launcher.config(a)

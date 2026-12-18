@@ -78,6 +78,10 @@ constexpr size_t kNvfp4Tail = 16;
 bool native_experts_available() noexcept;
 /// Fills `f` for a layer; false (with a reason) when ggml-cpu has no dot product for a type.
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err);
+/// For callers of the native row kernels with their own activation scratch.
+/// The fixed-size run_split_multi_native buffers still require native_fmt.
+bool native_fmt_for_buffers(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f,
+                            std::string& err, size_t act_capacity, size_t h_capacity);
 
 /// x (n_embd floats) -> the gate/up activation (act_bytes), rotated first when the layer is Hadamard-folded.
 void native_quant_act(const NativeFmt& f, const float* x, void* dst);

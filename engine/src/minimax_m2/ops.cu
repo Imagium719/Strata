@@ -1,6 +1,7 @@
 #include "ops.hpp"
 #include <algorithm>
 #include <math_constants.h>
+#include <type_traits>
 
 // This standalone target has no speculative verification or dependent launches.
 namespace strata::kernels {
@@ -35,7 +36,15 @@ __global__ void router_dot(const float* x, const float* matrix, float* logits) {
     if (j == 0) logits[blockIdx.x] = sums[0];
 }
 
-__global__ void append_kv(const float* k, const float* v, half* cache, int pos, int stride) {
+// Keep the ordinary launch's scalar arguments and reduction order unchanged.
+__device__ __forceinline__ int position_of(int pos) { return pos; }
+__device__ __forceinline__ int position_of(const int* pos) { return *pos; }
+__device__ __forceinline__ int length_of(int length) { return length; }
+__device__ __forceinline__ int length_of(const int* pos) { return *pos + 1; }
+
+template <class Position>
+__global__ void append_kv(const float* k, const float* v, half* cache, Position position, int stride) {
+    const int pos = position_of(position);
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     // Keys are read across adjacent positions, values across adjacent channels.
     // Pack K as [channel, position] and V as [position, channel].
@@ -46,11 +55,11 @@ __global__ void append_kv(const float* k, const float* v, half* cache, int pos, 
 #include "kv_cache.cuh"
 
 // One block per query head per row. Future KV rows must remain invisible.
-template <bool Packed>
-__global__ void gqa(const float* q, KVView<Packed> cache, int length, float* out, int base) {
+template <bool Packed, class Length>
+__global__ void gqa(const float* q, KVView<Packed> cache, Length end, float* out, int base) {
     q += blockIdx.y * Q;
     out += blockIdx.y * Q;
-    length += blockIdx.y;
+    const int length = length_of(end) + blockIdx.y;
     extern __shared__ float scores[];
     __shared__ float reduction[Threads];
     int j = threadIdx.x, h = blockIdx.x;
@@ -104,7 +113,7 @@ void attend(const float* q, KVView<Packed> cache, int pos, float* y, cudaStream_
     // head. On decode, reuse the long-context GQA split across nonempty tiles.
     // Use the existing reduction order if no scratch is available.
     const int length = pos + rows;
-    const bool split = split_decode && rows == 1 && scratch && length > (Packed ? 256 : 512);
+    const bool split = split_decode && rows == 1 && scratch && length > short_decode_limit(Packed, true);
     if (length <= ShortContext && !split) {
         // One extra float at the end of each aligned row stores its denominator.
         const int pitch = (pos + rows + 32) & ~31;
@@ -126,7 +135,30 @@ void attend(const float* q, KVView<Packed> cache, int pos, float* y, cudaStream_
         if (parts > 1) merge_tiles<<<rows * NumHeads, Head, 0, s>>>(scratch, parts, y);
     }
 }
+
+template <bool Packed>
+void decode(const float* q, KVView<Packed> cache, const int* position, float* y, cudaStream_t stream,
+            float* scratch, int short_limit, bool tiled) {
+    if (!tiled) {
+        gqa<<<Q / Head, Threads, short_limit * sizeof(float), stream>>>(q, cache, position, y, 0);
+        return;
+    }
+    attend_tiles<<<dim3(KV / Head, 1, AttentionParts), Head, 0, stream>>>(q, cache, position, y, 0, scratch);
+    merge_tiles<<<NumHeads, Head, 0, stream>>>(scratch, position, y);
+}
 } // namespace
+
+void decode_attention(const float* q, const float* k, const float* v, half* cache, const int* position,
+                      float* y, cudaStream_t stream, int stride, float* scratch, bool kv8,
+                      int short_limit, bool tiled) {
+    if (kv8) {
+        append_kv8<<<KV / Threads, Threads, 0, stream>>>(k, v, cache, position, stride);
+        decode(q, KVView<true>{cache, stride}, position, y, stream, scratch, short_limit, tiled);
+    } else {
+        append_kv<<<KV / Threads, Threads, 0, stream>>>(k, v, cache, position, stride);
+        decode(q, KVView<false>{cache, stride}, position, y, stream, scratch, short_limit, tiled);
+    }
+}
 void attention(const float* q, const float* k, const float* v, half* cache, int pos, float* y, cudaStream_t s, int rows,
                int base, int stride, float* scratch, std::span<float> prefill, bool kv8, bool tensor, bool split_decode) {
     if (kv8) {

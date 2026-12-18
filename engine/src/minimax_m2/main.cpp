@@ -1,5 +1,7 @@
 // MiniMax M2.7 shape engine for UD-Q4_K_M and mixed-width RP expert packs.
 #include "batch_moe.hpp"
+#include "cpu_experts.hpp"
+#include "decode_graph.hpp"
 #include "strata/core/serve_input.hpp"
 #include "dense.hpp"
 #ifdef MM2_EXPERT_OFFSETS
@@ -114,13 +116,14 @@ struct Layer {
 
 // One process owns all allocations until exit. Never map a file into the decode path.
 struct Counters {
-    size_t misses = 0, uploads = 0, bytes = 0, swaps = 0, exchange = 0;
+    size_t misses = 0, uploads = 0, bytes = 0, swaps = 0, exchange = 0, cpu = 0;
     void merge(const Counters& v) {
         misses += v.misses;
         uploads += v.uploads;
         bytes += v.bytes;
         swaps += v.swaps;
         exchange += v.exchange;
+        cpu += v.cpu;
     }
 };
 
@@ -128,6 +131,7 @@ struct Card {
     std::mutex lock;
     Residency banks[BatchMoe::MaxGroups];
     BatchMoe moe;
+    DecodeGraph graph;
     Counters stats;
     std::vector<int> selected;
     std::vector<float> gates;
@@ -209,6 +213,10 @@ struct StudyRequest {
 struct Model {
     int stride = Context;
     size_t vram_cap = 0;
+    int cpu_workers = 0, cpu_percent = 0;
+    size_t cpu_limit = 0;
+    std::unique_ptr<CpuExperts> cpu_experts;
+    bool decode_graph = false;
     bool balance_layers = false, kv8 = false, fast_attention = false, fast_experts = false, split_decode = false;
     int count_experts = Experts;
 #ifdef MM2_EXPERT_OFFSETS
@@ -275,6 +283,7 @@ void Model::load(const std::string& path, bool plan) {
     count_experts = int(count_field->num());
     const uint64_t ne = count_experts;
     std::vector<std::string> suffixes{"_exps.weight"};
+    require(!cpu_workers || mixed, "CPU decode requires an M2 RP pack");
     if (mixed) {
         for (int j = 1; j <= BatchMoe::MaxGroups - 2; ++j) {
             auto suffix = "_m" + std::to_string(j) + "_exps.weight";
@@ -432,6 +441,9 @@ void Model::load(const std::string& path, bool plan) {
         Card& c = cards[d];
         c.init(d, balance_layers ? 0 : cuts[d + 1] - cuts[d], biggest, capacity, stride, d + 1 == n_cards,
                mixed, kv8, fast_experts);
+        if (decode_graph)
+            c.graph.init({c.ids, c.indices, c.tokens, c.norm, c.weights, c.parts, c.tmp, c.staging, c.quant,
+                          c.scratch, biggest});
         if (split_decode && !c.attention_scratch) {
             // The expert outputs are dead when attention starts. Both use the card stream.
             auto workspace = c.moe.workspace();
@@ -699,42 +711,61 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
     } else
         GPU(cudaMemcpyAsync(c.x, bridge, bytes, cudaMemcpyHostToDevice, s));
 
+    bool use_fast_projections = fast_projections;
+    bool graph = decode_graph && !prompt && rows == 1 && !req && !window && !routes;
+    const int short_limit = short_decode_limit(kv8, split_decode);
+    const bool tiled = pos >= short_limit;
     for (int i = first; i < last; i++) {
         Layer& l = layers[i];
-        auto rms = [&](float* in, const char* name, float* out, int width) {
-            K::native_qsa_rms_norm_weighted(in, l.f32(name), out, width, rows, 1e-6f, s);
+        auto project = [&] {
+            auto rms = [&](float* in, const char* name, float* out, int width) {
+                K::native_qsa_rms_norm_weighted(in, l.f32(name), out, width, rows, 1e-6f, s);
+            };
+            rms(c.x, "attn_norm.weight", c.norm, Hidden);
+            K::quantize_q8_1_rows(c.norm, rows, Hidden, c.quant, s);
+            dense_q8(l.weights.at("attn_q.weight"), c.quant, c.q, Hidden, Q, rows, s, use_fast_projections);
+            dense_q8(l.weights.at("attn_k.weight"), c.quant, c.k, Hidden, KV, rows, s, use_fast_projections);
+            dense_q8(l.weights.at("attn_v.weight"), c.quant, c.v, Hidden, KV, rows, s, use_fast_projections);
+            // M2 normalizes the entire projection first, then rotates 64 channels per head.
+            rms(c.q, "attn_q_norm.weight", c.q, Q);
+            rms(c.k, "attn_k_norm.weight", c.k, KV);
+            K::native_rope_apply(c.q, c.q, rows * Q / Head, Head, 64, rope, c.positions, s);
+            K::native_rope_apply(c.k, c.k, rows * KV / Head, Head, 64, rope, c.positions + key_base, s);
+            static const bool grouped_gqa = [] {
+                const char* value = std::getenv("STRATA_MM2_GQA");
+                return value && !std::strcmp(value, "1");
+            }();
+            half* kv = window ? layers[cuts[d]].kv + size_t(i - first) * kv_words(window, kv8) : l.kv;
+            if (graph)
+                decode_attention(c.q, c.k, c.v, kv, c.positions, c.att, s, stride, c.attention_scratch,
+                                 kv8, short_limit, tiled);
+            else
+                attention(c.q, c.k, c.v, kv, pos, c.att, s, rows, req ? req->base : 0, window ? window : stride,
+                          c.attention_scratch, grouped_gqa ? c.moe.workspace() : std::span<float>{},
+                          kv8, fast_attention, split_decode && !prompt);
+            K::quantize_q8_1_rows(c.att, rows, Q, c.quant, s);
+            dense_q8(l.weights.at("attn_output.weight"), c.quant, c.tmp, Q, Hidden, rows, s, use_fast_projections);
+            residual(c.x, c.tmp, s, rows);
+            rms(c.x, "ffn_norm.weight", c.norm, Hidden);
+            if (req && req->capture_length && req->score_start < 0)
+                req->capture(i, pos, rows, c.norm, s);
+            dense_gate(c.norm, l.f32("ffn_gate_inp.weight"), c.logits, rows, s);
+            strata::ling32::gpu::alflb_route(c.logits, nullptr, l.f32("exp_probs_b.bias"), Experts, 1, 1, Top, 1.f, true,
+                                             c.ids, c.weights, rows, s);
         };
-        rms(c.x, "attn_norm.weight", c.norm, Hidden);
-        K::quantize_q8_1_rows(c.norm, rows, Hidden, c.quant, s);
-        dense_q8(l.weights.at("attn_q.weight"), c.quant, c.q, Hidden, Q, rows, s, fast_projections);
-        dense_q8(l.weights.at("attn_k.weight"), c.quant, c.k, Hidden, KV, rows, s, fast_projections);
-        dense_q8(l.weights.at("attn_v.weight"), c.quant, c.v, Hidden, KV, rows, s, fast_projections);
-        // M2 normalizes the entire projection first, then rotates 64 channels per head.
-        rms(c.q, "attn_q_norm.weight", c.q, Q);
-        rms(c.k, "attn_k_norm.weight", c.k, KV);
-        K::native_rope_apply(c.q, c.q, rows * Q / Head, Head, 64, rope, c.positions, s);
-        K::native_rope_apply(c.k, c.k, rows * KV / Head, Head, 64, rope, c.positions + key_base, s);
-        static const bool grouped_gqa = [] {
-            const char* value = std::getenv("STRATA_MM2_GQA");
-            return value && !std::strcmp(value, "1");
-        }();
-        half* kv = window ? layers[cuts[d]].kv + size_t(i - first) * kv_words(window, kv8) : l.kv;
-        attention(c.q, c.k, c.v, kv, pos, c.att, s, rows, req ? req->base : 0, window ? window : stride, c.attention_scratch,
-                  grouped_gqa ? c.moe.workspace() : std::span<float>{}, kv8, fast_attention, split_decode && !prompt);
-        K::quantize_q8_1_rows(c.att, rows, Q, c.quant, s);
-        dense_q8(l.weights.at("attn_output.weight"), c.quant, c.tmp, Q, Hidden, rows, s, fast_projections);
-        residual(c.x, c.tmp, s, rows);
-        rms(c.x, "ffn_norm.weight", c.norm, Hidden);
-        if (req && req->capture_length && req->score_start < 0)
-            req->capture(i, pos, rows, c.norm, s);
-        dense_gate(c.norm, l.f32("ffn_gate_inp.weight"), c.logits, rows, s);
-        strata::ling32::gpu::alflb_route(c.logits, nullptr, l.f32("exp_probs_b.bias"), Experts, 1, 1, Top, 1.f, true,
-                                         c.ids, c.weights, rows, s);
+        auto* cpu = !prompt && rows == 1 ? cpu_experts.get() : nullptr;
         int* selected = c.selected.data();
-        GPU(cudaMemcpyAsync(selected, c.ids, rows * Top * sizeof(int), cudaMemcpyDeviceToHost, s));
-        if (routes || (req && req->wants_routes()))
-            GPU(cudaMemcpyAsync(c.gates.data(), c.weights, rows * Top * sizeof(float), cudaMemcpyDeviceToHost, s));
-        GPU(cudaStreamSynchronize(s));
+        BatchMoe::Stats stats;
+        if (graph) {
+            stats = c.graph.run(i, tiled, l.ranges, selected, s, cpu, project);
+        } else {
+            project();
+            if (cpu) cpu->stage_input(c.norm, s);
+            GPU(cudaMemcpyAsync(selected, c.ids, rows * Top * sizeof(int), cudaMemcpyDeviceToHost, s));
+            if (routes || (req && req->wants_routes()))
+                GPU(cudaMemcpyAsync(c.gates.data(), c.weights, rows * Top * sizeof(float), cudaMemcpyDeviceToHost, s));
+            GPU(cudaStreamSynchronize(s));
+        }
         if (count_experts < Experts)
             for (int k = 0; k < rows * Top; ++k)
                 require(selected[k] >= 0 && selected[k] < count_experts, "router selected padded row");
@@ -759,8 +790,9 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
             }
         }
         const auto& layout = l.groups[0].layout;
-        if (rows > 1 || l.groups.size() > 1) {
-            auto stats = c.moe.run_groups(l.ranges, c.norm, selected, c.weights, c.tmp, rows, s);
+        if (graph || rows > 1 || l.groups.size() > 1 || cpu) {
+            if (!graph) stats = c.moe.run_groups(l.ranges, c.norm, selected, c.weights, c.tmp, rows, s, cpu);
+            c.stats.cpu += stats.cpu;
             c.stats.misses += stats.misses;
             c.stats.uploads += stats.uploads;
             c.stats.bytes += stats.bytes;
@@ -1022,8 +1054,8 @@ int main(int argc, char** argv) try {
     // This affects only this standalone process. Honor an external override.
     require(setenv("STRATA_KQ_SPLIT", "1", 0) == 0, "cannot select K-quant kernels");
     require(argc >= 3, "usage: strata-minimax-m2 --serve --model MODEL | MODEL --plan | --study [--kv-pool N] [--study-lanes N] [--capture-context N] [--capture-pipeline] | --chat [--context N] | N_NEW [--batch 1..1024] "
-                       "[--adaptive] [--rp-cache] [--vram-mib N] [--balance-layers] [--kv8] [--cache-order FILE] [--compare] "
-                       "[--fast-projections] [--fast-attention] [--fast-experts] [--split-decode] [--route-stats NEW.csv] "
+                       "[--cpu-experts WORKERS] [--cpu-expert-kib MAX] [--cpu-expert-pct PERCENT] [--adaptive] [--rp-cache] [--vram-mib N] [--balance-layers] [--kv8] [--cache-order FILE] [--compare] "
+                       "[--fast-projections] [--fast-attention] [--fast-experts] [--split-decode] [--decode-graph] [--route-stats NEW.csv] "
 #ifdef MM2_EXPERT_OFFSETS
                        "[--expert-offsets FILE] "
 #endif
@@ -1048,12 +1080,20 @@ int main(int argc, char** argv) try {
             require(i + 1 < argc, "missing value for " + arg);
             return argv[++i];
         };
-        if (arg == "--cache-order") {
+        if (arg == "--cpu-experts") {
+            model.cpu_workers = number(value(), 1, 256);
+        } else if (arg == "--cpu-expert-pct") {
+            model.cpu_percent = number(value(), 1, 100);
+        } else if (arg == "--cpu-expert-kib") {
+            model.cpu_limit = size_t(number(value(), 1, 65536))*1024;
+        } else if (arg == "--cache-order") {
             model.cache_order = value();
         } else if (arg == "--balance-layers") {
             model.balance_layers = true;
         } else if (arg == "--kv8") {
             model.kv8 = true;
+        } else if (arg == "--decode-graph") {
+            model.decode_graph = true;
         } else if (arg == "--split-decode") {
             model.split_decode = true;
         } else if (arg == "--fast-experts") {
@@ -1107,6 +1147,14 @@ int main(int argc, char** argv) try {
             prompts.push_back(parse(arg));
     }
     std::ifstream file;
+    require(!model.decode_graph || chat || plan, "--decode-graph requires chat, serve or plan");
+    if (model.decode_graph) std::cerr << "CUDA graphs for single-token decode and resident experts\n";
+    require(!model.cpu_percent || model.cpu_workers, "--cpu-expert-pct requires --cpu-experts");
+    require(!model.cpu_limit || model.cpu_workers, "--cpu-expert-kib requires --cpu-experts");
+    require(!model.cpu_workers || chat || plan, "--cpu-experts requires chat, serve or plan");
+#ifndef STRATA_NATIVE_EXPERTS
+    require(!model.cpu_workers, "CPU experts require STRATA_NATIVE_EXPERTS=ON");
+#endif
     require(!model.rp_cache || !model.cache_order.empty(), "--rp-cache requires --cache-order");
     if (model.rp_cache) std::cerr << "RP expert placement, checks every 8 tokens, margin 6, prior 2\n";
     require(!model.capture_pipeline || (model.capture_context && model.capacity <= 256 &&
@@ -1142,6 +1190,15 @@ int main(int argc, char** argv) try {
     }
     model.load(argv[serve ? 3 : 1], plan);
     if (plan) return 0;
+    if (model.cpu_workers) {
+        model.cpu_experts = std::make_unique<CpuExperts>(model.cpu_workers,
+            model.cpu_limit ? model.cpu_limit : std::numeric_limits<size_t>::max(),
+            model.cpu_percent ? model.cpu_percent : 100);
+        for (const auto& layer : model.layers)
+            for (const auto& group : layer.groups) model.cpu_experts->prepare(group.layout);
+        std::cerr << "CPU decode workers=" << model.cpu_workers << " max_expert_bytes="
+                  << model.cpu_limit << " max_percent=" << model.cpu_experts->percent() << "\n";
+    }
     std::cerr << "GGUF files closed. Starting inference.\n";
     if (chat) {
         require(!serve || model.eos == 200020, "M2.7 server expects EOS 200020");

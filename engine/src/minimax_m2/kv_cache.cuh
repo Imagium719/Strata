@@ -39,7 +39,9 @@ __device__ __forceinline__ signed char kv_code(float x, half scale) {
     return static_cast<signed char>(min(127, max(-127, __float2int_rn(x / __half2float(scale)))));
 }
 
-__global__ void append_kv8(const float* k, const float* v, half* cache, int pos, int stride) {
+template <class Position>
+__global__ void append_kv8(const float* k, const float* v, half* cache, Position position, int stride) {
+    const int pos = position_of(position);
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int c = i % KV, t = pos + i / KV;
     auto codes = reinterpret_cast<signed char*>(cache);

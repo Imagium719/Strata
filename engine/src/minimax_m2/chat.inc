@@ -115,6 +115,7 @@ void chat_loop(Model& model, bool serve) {
         std::string reason = "length";
         bool closed = false;
         int fed = 0, made = 0;
+        CpuExperts::DecodeHost host(model.cpu_experts.get());
         while (made < q.limit) {
             if (in.stop.load()) { reason = "cancel"; break; }
             if (made) {
@@ -142,7 +143,10 @@ void chat_loop(Model& model, bool serve) {
                   << " generated=" << made << " decode_s=" << decode_ms/1000
                   << " prompt_misses=" << prompt_stats.misses << " prompt_bytes=" << prompt_stats.bytes
                   << " prompt_swaps=" << prompt_stats.exchange << " decode_misses=" << stats.misses
-                  << " decode_bytes=" << stats.bytes << " decode_swaps=" << stats.exchange << std::endl;
+                  << " decode_bytes=" << stats.bytes << " decode_swaps=" << stats.exchange;
+        if (stats.cpu) std::cerr << " decode_cpu=" << stats.cpu << " decode_cpu_result_bytes="
+                                 << stats.cpu*Hidden*sizeof(float);
+        std::cerr << std::endl;
         if (serve) {
             // A streamed miss is already in lookups. Strata reserves offloaded
             // for routes that bypass this cache entirely (e.g. peer compute).

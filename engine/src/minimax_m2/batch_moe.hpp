@@ -7,6 +7,7 @@
 #include <span>
 
 namespace mm2 {
+class CpuExperts;
 struct BatchMoe {
     static constexpr int MaxGroups = 6;
     using Locations = std::array<const unsigned char*, Experts>;
@@ -14,6 +15,7 @@ struct BatchMoe {
         size_t misses = 0;  // token/expert pairs that use host weights
         size_t uploads = 0; // distinct host experts
         size_t bytes = 0;
+        size_t cpu = 0; // decode misses evaluated in host memory
     };
 
     BatchMoe() = default;
@@ -44,7 +46,7 @@ struct BatchMoe {
     Stats run_split(const Range& low, const Range& high, const float* x, const int* ids, const float* weights,
                     float* output, int rows, cudaStream_t stream);
     Stats run_groups(std::span<const Range> ranges, const float* x, const int* ids, const float* weights,
-                     float* output, int rows, cudaStream_t stream);
+                     float* output, int rows, cudaStream_t stream, CpuExperts* cpu = nullptr);
 
   private:
     struct Plan;

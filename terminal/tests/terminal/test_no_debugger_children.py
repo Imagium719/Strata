@@ -67,6 +67,15 @@ class SpawnEnvironments(unittest.TestCase):
         self.assertEqual(server.vision_env({"vision": {"cuda_device": 1}}, env)[NO_BACKTRACE], "1")     # the copy for a reader on its own card
         self.assertEqual(server.child_env({}, offline=True)[NO_BACKTRACE], "1")
 
+    def test_minimax_plan_uses_the_engine_environment(self):
+        from strata_cli import minimax_m2_cmd
+        cfg = {"exe": sys.executable, "args": ["--model", "local.m2rp"], "gpu": [1]}
+        with mock.patch.object(minimax_m2_cmd, "config", return_value=cfg), \
+                mock.patch.object(minimax_m2_cmd.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
+            self.assertEqual(minimax_m2_cmd.run(mock.Mock(plan=True, print_config=False)), 0)
+        self.assertEqual(run.call_args.args[0], [sys.executable, "local.m2rp", "--plan"])
+        self.assertEqual(run.call_args.kwargs["env"][NO_BACKTRACE], "1")
+
     def test_the_vision_section_env_reaches_the_reader_alone(self):
         import serve.server as server
         cfg = {"env": {"STRATA_X": "engine"}, "vision": {"env": {"GPU_MAX_HW_QUEUES": 1, "STRATA_X": "reader"}}}
@@ -161,6 +170,7 @@ class EntryPointsSetItForEveryChild(unittest.TestCase):
 # listed here (and, when it starts a Strata program - the engine, the picture reader, sd-cli, setup, a worker - it builds its environment with
 # quiet_crash_env or inherits the one an entry point set).
 STRATA_PROGRAMS = {
+    "strata_cli/minimax_m2_cmd.py": 1,  # MiniMax memory plan, through server.child_env
     "serve/server.py": 6,              # the engine, the picture reader (env from child_env / vision_env), the strata-device probe, before_load commands, --export-tokenizer (quiet_crash_env)
     "serve/server_parts/engines.py": 2,   # (moved out of serve/server.py unchanged, file split)
     "serve/images.py": 1,              # sd-cli (image_env)

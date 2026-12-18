@@ -1,6 +1,7 @@
 // Standalone SM75 test. Distinct synthetic expert blobs, no model file.
 // Compare every row and entry order with the original per-token CUDA path.
 #include "batch_moe.hpp"
+#include "cpu_experts.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include <algorithm>
 #include <cmath>
@@ -256,6 +257,44 @@ void mixed(int gu, int down, int width, bool mma = false) {
         run(0, ref);
         K::native_expert_set_mode(-1, 0);
         if (!std::all_of(ref.begin(), ref.end(), [](float v) { return std::isfinite(v); })) std::exit(7);
+#ifdef STRATA_NATIVE_EXPERTS
+        // Mix hits, PCIe uploads, and CPU results in shuffled router slots.
+        // Exercise the all-CPU case too, with no GPU expert entries.
+        if (rows == 1 && gu == 16 && down == 16 && width == 256 && !mma) {
+            for (auto [limit, pct] : {std::pair{low.bytes, 100}, std::pair{high.bytes, 100},
+                                      std::pair{high.bytes, 45}}) {
+                CpuExperts cpu(3, limit, pct);
+                cpu.prepare(low);
+                cpu.prepare(high);
+                for (int cold : {0, 2, 5}) {
+                    auto a = device[0], b = device[1];
+                    std::fill_n(a.begin(), cold, nullptr);
+                    std::fill_n(b.begin(), cold, nullptr);
+                    const BatchMoe::Range ranges[] = {{low, a, host[0], N}, {high, b, host[1], N}};
+                    cpu.stage_input(x, stream);
+                    check(cudaStreamSynchronize(stream));
+                    auto stats = batched.run_groups(ranges, x, ids.data(), w, out, 1, stream, &cpu);
+                    check(cudaStreamSynchronize(stream));
+                    check(cudaMemcpy(got.data(), out, Hidden*sizeof(float), cudaMemcpyDeviceToHost));
+                    // The narrow group comes first. Charge its CPU results
+                    // before testing how many full-width experts still fit.
+                    size_t budget = (std::min(cold, 3)*low.bytes + cold*high.bytes)*pct/100;
+                    budget -= std::min(cold, 3)*low.bytes;
+                    const size_t uploads = limit == low.bytes ? cold : cold-budget/high.bytes;
+                    if (stats.misses != size_t(std::min(3, cold)+cold) || stats.uploads != uploads ||
+                        stats.cpu + uploads != stats.misses || stats.bytes != uploads*high.bytes) std::exit(11);
+                    double err = 0, base = 0;
+                    for (int k = 0; k < Hidden; ++k) {
+                        err += std::pow(got[k] - ref[k], 2);
+                        base += std::pow(ref[k], 2);
+                    }
+                    const double rel = std::sqrt(err/base);
+                    std::printf("CPU experts %zu uploads %zu relative RMS %.6f\n", stats.cpu, uploads, rel);
+                    if (!(rel < 0.05) || (!cold && got != ref)) std::exit(12);
+                }
+            }
+        }
+#endif
         for (int n : {0, 3, 9, 13}) {
             run(n, got);
             if (ref != got) std::exit(8);

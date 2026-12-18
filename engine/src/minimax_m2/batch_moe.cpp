@@ -1,4 +1,5 @@
 #include "batch_moe.hpp"
+#include "cpu_experts.hpp"
 #include "expert_mma.hpp"
 #include "strata/core/dma_batch.hpp"
 #include "strata/kernels/native_moe.hpp"
@@ -96,7 +97,8 @@ BatchMoe::Stats BatchMoe::run_split(const Range& low, const Range& high, const f
 }
 
 BatchMoe::Stats BatchMoe::run_groups(std::span<const Range> ranges, const float* x, const int* ids,
-                                     const float* weights, float* output, int rows, cudaStream_t stream) {
+                                     const float* weights, float* output, int rows, cudaStream_t stream, CpuExperts* cpu) {
+    if (cpu && rows != 1) throw std::invalid_argument("CPU experts require a single decode row");
     if (!weights || !output || !x || !stream || !ids || rows < 1 || rows > capacity_)
         throw std::invalid_argument("batch MoE: invalid arguments");
     if (ranges.empty() || ranges.size() > MaxGroups) throw std::invalid_argument("batch MoE: bad group count");
@@ -119,6 +121,19 @@ BatchMoe::Stats BatchMoe::run_groups(std::span<const Range> ranges, const float*
     int hits[MaxGroups][Experts], resident[MaxGroups]{};
     int misses[Experts], cold = 0, boundary[MaxGroups+1]{};
     const unsigned char* sources[Experts];
+    // Limit CPU bytes per layer. A single miss stays on the GPU when the
+    // share is below 100%. Multiple misses can overlap compute and upload.
+    size_t cpu_left = size_t(-1);
+    if (cpu && cpu->percent() < 100) {
+        size_t total = 0;
+        for (int g = 0; g < N; ++g)
+            for (int i = 0; i < Top; ++i) {
+                const int id = ids[i] - offsets[g];
+                if (id >= 0 && id < ranges[g].count && !ranges[g].device[id])
+                    total += ranges[g].layout.bytes;
+            }
+        cpu_left = total * cpu->percent() / 100;
+    }
     Stats stats;
     for (int g = 0; g < N; ++g) {
         const auto& [layout, device, host, size] = ranges[g];
@@ -133,6 +148,13 @@ BatchMoe::Stats BatchMoe::run_groups(std::span<const Range> ranges, const float*
             } else {
                 if (!host[id]) throw std::runtime_error("batch MoE: missing expert blob");
                 stats.misses += count[global];
+                if (cpu && layout.bytes <= cpu_left && count[global] == 1 &&
+                    cpu->accept(layout, host[id], std::find(ids, ids+Top, global)-ids)) {
+                    cpu_left -= layout.bytes;
+                    cursor[global] = -1;
+                    ++stats.cpu;
+                    continue;
+                }
                 stats.bytes += layout.bytes;
                 sources[cold] = host[id];
                 misses[cold++] = id;
@@ -206,9 +228,10 @@ BatchMoe::Stats BatchMoe::run_groups(std::span<const Range> ranges, const float*
             cpu_->data[groups+k] = task.length;
         }
     }
-    if (entries != rows * Top) throw std::logic_error("batch MoE: incomplete entry plan");
+    if (entries + int(stats.cpu) != rows * Top) throw std::logic_error("batch MoE: incomplete entry plan");
     const int indices = groups + jobs*(transfers+1);
-    for (int i = 0; i < entries; ++i) {
+    for (int i = 0; i < rows * Top; ++i) {
+        if (stats.cpu && cursor[ids[i]] < 0) continue;
         int p = cursor[ids[i]]++;
         cpu_->data[indices+p] = i;
         cpu_->data[indices+entries+p] = i / Top;
@@ -249,6 +272,9 @@ BatchMoe::Stats BatchMoe::run_groups(std::span<const Range> ranges, const float*
         }
         if (w) checked(cudaEventRecord(consumed_[b], stream));
     }
+    // The GPU work is already in flight. CPU results fill only the skipped
+    // rank slots and the same GPU reduction still applies the router weights.
+    if (cpu && stats.cpu) cpu->finish(parts_, stream);
     K::native_moe_combine_multi(parts_, weights, nullptr, output, Hidden, Top, rows, stream);
     return stats;
 }

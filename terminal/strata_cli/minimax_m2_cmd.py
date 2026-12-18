@@ -14,6 +14,16 @@ def add_parser(sp):
     p.add_argument("--context", type=int, help="total context in tokens (default from bundle)")
     p.add_argument("--prefill-batch", type=int, default=1024, help="tokens per prompt chunk")
     p.add_argument("--vram-mib", type=int, help="optional per-card VRAM cap")
+    p.add_argument("--decode-graph", action="store_true",
+                   help="use CUDA graphs to run resident experts while the CPU handles misses")
+    p.add_argument("--fixed-expert-cache", action="store_true",
+                   help="keep the initial expert placement for comparisons across requests")
+    p.add_argument("--cpu-experts", type=int, metavar="WORKERS",
+                   help="use Strata CPU workers for decode misses (off by default)")
+    p.add_argument("--cpu-expert-pct", type=int, metavar="PERCENT",
+                   help="cap CPU work at this percentage of missing expert bytes per layer (1..100)")
+    p.add_argument("--cpu-expert-kib", type=int, metavar="MAX",
+                   help="only compute missing experts up to this many KiB on CPU")
     p.add_argument("--log", type=Path, help="append native engine output and placement counters to this file")
     p.add_argument("--port", type=int, default=8095)
     p.add_argument("--thinking", choices=("on", "off"), default="on")
@@ -46,9 +56,25 @@ def config(a):
     ctx = int(info["context"]) if a.context is None else a.context
     if not 256 <= ctx <= 65536 or not 1 <= a.prefill_batch <= 1024 or not 1 <= a.port <= 65535:
         raise ValueError("expected context 256..65536, prefill batch 1..1024 and port 1..65535")
-    args = ["--model", str(model), "--cache-order", str(order), "--adaptive", "--rp-cache", "--balance-layers",
-            "--kv8", "--split-decode", "--fast-attention", "--fast-experts", "--fast-projections",
-            "--context", str(ctx), "--prefill-batch", str(a.prefill_batch)]
+    args = ["--model", str(model), "--cache-order", str(order)]
+    if not a.fixed_expert_cache:
+        args.extend(["--adaptive", "--rp-cache"])
+    args.extend(["--balance-layers", "--kv8", "--split-decode", "--fast-attention", "--fast-experts",
+                 "--fast-projections", "--context", str(ctx), "--prefill-batch", str(a.prefill_batch)])
+    if a.decode_graph:
+        args.append("--decode-graph")
+    if a.cpu_experts is not None:
+        if not 1 <= a.cpu_experts <= 256:
+            raise ValueError("--cpu-experts expects 1..256 workers")
+        args.extend(["--cpu-experts", str(a.cpu_experts)])
+    if a.cpu_expert_kib is not None:
+        if a.cpu_experts is None or not 1 <= a.cpu_expert_kib <= 65536:
+            raise ValueError("--cpu-expert-kib requires --cpu-experts and a limit of 1..65536 KiB")
+        args.extend(["--cpu-expert-kib", str(a.cpu_expert_kib)])
+    if a.cpu_expert_pct is not None:
+        if a.cpu_experts is None or not 1 <= a.cpu_expert_pct <= 100:
+            raise ValueError("--cpu-expert-pct requires --cpu-experts and a limit of 1..100")
+        args.extend(["--cpu-expert-pct", str(a.cpu_expert_pct)])
     if a.vram_mib is not None:
         args.extend(["--vram-mib", str(a.vram_mib)])
     return {**({"log": str(a.log.resolve())} if a.log else {}),

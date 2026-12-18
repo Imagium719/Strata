@@ -10231,3 +10231,8 @@ bool gemm_iq_f16_grouped(int, const void*, size_t, int, int, const void*, int, c
 }
 }  // namespace strata::kernels
 #endif
+
+#if defined(STRATA_MM2_IQ_PREFILL)
+// The private SM75 M2 target shares row_dotn and q8_1_store with grouped MoE.
+#include "../../minimax_m2/mixed_decode.cuh"
+#endif

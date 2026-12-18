@@ -15,13 +15,22 @@ __device__ __forceinline__ float warp_reduce(float v) {
     return v;
 }
 
-template <bool Packed>
-__global__ void attend_tiles(const float* __restrict__ q, KVView<Packed> cache, int length,
+__device__ __forceinline__ int decode_parts(const int* position) {
+    return min(AttentionParts, (*position + Head) / Head);
+}
+
+template <bool Packed, class Length>
+__global__ void attend_tiles(const float* __restrict__ q, KVView<Packed> cache, Length limit,
                              float* __restrict__ out, int base, float* __restrict__ partial) {
     constexpr int W = HeadsPerKV;
     const int j = threadIdx.x, row = blockIdx.y, group = blockIdx.x, start = group * Head;
-    const int part = blockIdx.z, parts = gridDim.z, first = row * NumHeads + group * W;
-    length += row;
+    const int part = blockIdx.z, first = row * NumHeads + group * W;
+    int parts = gridDim.z;
+    if constexpr (std::is_pointer_v<Length>) {
+        parts = decode_parts(limit);
+        if (part >= parts) return;
+    }
+    const int length = length_of(limit) + row;
     const int tiles = (length + Head - 1) / Head;
     const int begin = tiles * part / parts, end = tiles * (part + 1) / parts;
     __shared__ float query[W][Head], scores[W][Head], reduce[W][Head/32];
@@ -99,7 +108,11 @@ __global__ void attend_tiles(const float* __restrict__ q, KVView<Packed> cache, 
     }
 }
 
-__global__ void merge_tiles(const float* __restrict__ partial, int parts, float* __restrict__ out) {
+template <class Limit>
+__global__ void merge_tiles(const float* __restrict__ partial, Limit limit, float* __restrict__ out) {
+    int parts;
+    if constexpr (std::is_pointer_v<Limit>) parts = decode_parts(limit);
+    else parts = limit;
     const int j = threadIdx.x, index = blockIdx.x;
     float maximum = -CUDART_INF_F, total = 0.f, value = 0.f;
     for (int b = 0; b < parts; ++b) {

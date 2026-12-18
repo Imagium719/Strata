@@ -1,5 +1,6 @@
 // Run the native server loop against a deterministic forward pass, without
 // allocating the model. Count positions and check the actual wire responses.
+#include "cpu_experts.hpp"
 #include "sampler.hpp"
 #include "strata/core/serve_input.hpp"
 #include <chrono>
@@ -7,9 +8,10 @@
 #include <sstream>
 
 namespace fixture {
+using mm2::CpuExperts;
 using mm2::Sampler;
 using Clock = std::chrono::steady_clock;
-constexpr int Vocab = Sampler::TokenCount, Top = 8, Layers = 62;
+constexpr int Hidden = 3072, Vocab = Sampler::TokenCount, Top = 8, Layers = 62;
 
 void require(bool ok, const std::string& message) {
     if (!ok) throw std::invalid_argument(message);
@@ -24,7 +26,8 @@ std::vector<int> parse_ids(const std::string& input, size_t) {
 
 struct Model {
     int stride = 256, capacity = 32, eos = 200020;
-    struct Stats { size_t misses = 0, bytes = 0, exchange = 0, uploads = 0; };
+    std::unique_ptr<CpuExperts> cpu_experts;
+    struct Stats { size_t misses = 0, bytes = 0, exchange = 0, uploads = 0, cpu = 0; };
     Stats take_stats() { return {}; }
     std::vector<std::pair<int, int>> chunks;
 

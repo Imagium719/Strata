@@ -387,6 +387,11 @@ bool kq512_ok(int type, bool direct) {
 }  // namespace
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
+    return native_fmt_for_buffers(gu_type, d_type, n_embd, n_ff, f, err, kNativeActBytes, kNativeHBytes);
+}
+
+bool native_fmt_for_buffers(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f,
+                            std::string& err, size_t act_capacity, size_t h_capacity) {
     init_once();
 #if defined(STRATA_HAVE_Q4S)
     // Q4S (.strata v1.1/v1.2 per-expert S_K + FWHT-128 float activations): synthetic type id kNativeTypeQ4s (150),
@@ -410,7 +415,7 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
         f.n_ff = n_ff;
         f.act_bytes = (size_t) n_embd * sizeof(float);
         f.h_bytes = (size_t) n_ff * sizeof(float);
-        if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes) {
+        if (f.act_bytes > act_capacity || f.h_bytes > h_capacity) {
             err = "native experts: Q4S float activation larger than the pool's buffers";
             return false;
         }
@@ -460,7 +465,7 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     }
     f.act_bytes = row_size_of(vdt_g, n_embd);
     f.h_bytes = row_size_of(vdt_d, n_ff);
-    if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes) {
+    if (f.act_bytes > act_capacity || f.h_bytes > h_capacity) {
         err = "native experts: activation larger than the pool's buffers";
         return false;
     }
