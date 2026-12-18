@@ -137,7 +137,7 @@ void test_experts(cudaStream_t stream, int pct, int gate = 16, int down = 16, in
     std::iota(order, order+Top+1, 0);
     check(cudaMemcpy(indices, order, sizeof(order), cudaMemcpyHostToDevice));
     check(cudaMemset(tokens, 0, Top*sizeof(int)));
-    int captures = 0;
+    int captures = 0, fixed_captures = 0, finishes = 0;
     {
         DecodeGraph graph;
         graph.init({ids, indices, tokens, x, weights, parts, out, staging, quant, scratch, slot});
@@ -146,12 +146,22 @@ void test_experts(cudaStream_t stream, int pct, int gate = 16, int down = 16, in
         std::array<float, Hidden> input, a, b;
         std::array<float, Top> w;
         std::array<int, Top> chosen, actual;
-        for (int iteration = 0; iteration < 18; ++iteration) {
-            // Same number of slots each time. All misses, all hits, a single
+        for (int iteration = 0; iteration < 36; ++iteration) {
+            const bool fixed = iteration >= 18;
+            // First exercise changing placements, then pin every expert. A single
             // nonempty group, and changing mixes in shuffled router order.
             for (int g : {0, 1})
                 for (int j = 0; j < N; ++j)
-                    device[g][j] = (j+iteration)%N < Top ? resident+(host[g][j]-pinned) : nullptr;
+                    device[g][j] = (fixed || (j+iteration)%N < Top) ? resident+(host[g][j]-pinned) : nullptr;
+            if (iteration == 0) {
+                bool refused = false;
+                try {
+                    graph.run_resident(3, false, ranges, stream, [] {}, [] {});
+                } catch (const std::invalid_argument&) {
+                    refused = true;
+                }
+                assert(refused);
+            }
             for (int k = 0; k < Top; ++k) {
                 int g = iteration % 3 == 0 ? iteration % 2 : k % 2;
                 int id = (k + (k < iteration%9 ? Top : 0) + 2*N - iteration) % N;
@@ -163,27 +173,34 @@ void test_experts(cudaStream_t stream, int pct, int gate = 16, int down = 16, in
             check(cudaMemcpy(x, input.data(), sizeof(input), cudaMemcpyHostToDevice));
             check(cudaMemcpy(weights, w.data(), sizeof(w), cudaMemcpyHostToDevice));
             check(cudaMemcpy(routes, chosen.data(), sizeof(chosen), cudaMemcpyHostToDevice));
-            if (cpu) {
+            if (cpu && !fixed) {
                 cpu->stage_input(x, stream);
                 check(cudaStreamSynchronize(stream));
             }
-            auto ref = ordinary.run_groups(ranges, x, chosen.data(), weights, out, 1, stream, cpu.get());
+            auto ref = ordinary.run_groups(ranges, x, chosen.data(), weights, out, 1, stream, fixed ? nullptr : cpu.get());
             check(cudaStreamSynchronize(stream));
             check(cudaMemcpy(a.data(), out, sizeof(a), cudaMemcpyDeviceToHost));
             check(cudaMemset(parts, 0xff, Top*Hidden*sizeof(float)));
-            auto got = graph.run(3, false, ranges, actual.data(), stream, cpu.get(), [&] {
-                ++captures;
+            BatchMoe::Stats got;
+            auto project = [&] {
+                if (fixed) ++fixed_captures;
+                else ++captures;
                 check(cudaMemcpyAsync(ids, routes, sizeof(chosen), cudaMemcpyDeviceToDevice, stream));
-            });
+            };
+            if (fixed) {
+                graph.run_resident(3, iteration % 2, ranges, stream, project, [&] { ++finishes; });
+            } else {
+                got = graph.run(3, false, ranges, actual.data(), stream, cpu.get(), project);
+            }
             check(cudaStreamSynchronize(stream));
             check(cudaMemcpy(b.data(), out, sizeof(b), cudaMemcpyDeviceToHost));
-            assert(chosen == actual);
+            if (!fixed) assert(chosen == actual);
             assert(ref.misses == got.misses && ref.bytes == got.bytes && ref.cpu == got.cpu && ref.uploads == got.uploads);
             assert(std::all_of(a.begin(), a.end(), [](float v){ return std::isfinite(v); }));
             assert(!std::memcmp(a.data(), b.data(), sizeof(a)));
         }
     }
-    assert(captures == 1);
+    assert(captures == 1 && fixed_captures == 2 && finishes == 2);
     for (void* p : std::vector<void*>{resident, x, weights, ids, routes, indices, tokens, parts, out,
                                       staging, quant, scratch}) check(cudaFree(p));
     check(cudaFreeHost(pinned));

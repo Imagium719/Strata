@@ -30,6 +30,11 @@ class DecodeGraph {
     BatchMoe::Stats run(int layer, bool tiled, std::span<const BatchMoe::Range> ranges, int* selected,
                         cudaStream_t stream, CpuExperts* cpu, const std::function<void()>& project);
 
+    // This layer must stay entirely on the GPU at fixed addresses. Graphs
+    // capture the projection through routing, all experts, and the residual.
+    void run_resident(int layer, bool tiled, std::span<const BatchMoe::Range> ranges, cudaStream_t stream,
+                      const std::function<void()>& project, const std::function<void()>& residual);
+
   private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

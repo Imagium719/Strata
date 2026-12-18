@@ -89,12 +89,14 @@ struct DecodeGraph::Impl {
     struct Layer {
         Graph dense[2][2]; // scalar or tiled attention, with or without a CPU input transfer
         Graph resident;
+        Graph fixed[2];
     };
     std::unique_ptr<Layer[]> layers;
     Buffers b{};
     int card = -1;
     Host* host = nullptr;
     Device* device = nullptr;
+    Device* tables = nullptr;
     cudaStream_t copies = nullptr;
     cudaEvent_t ready[Top]{};
 
@@ -104,9 +106,46 @@ struct DecodeGraph::Impl {
         layers.reset();
         if (copies) cudaStreamDestroy(copies);
         for (auto event : ready) if (event) cudaEventDestroy(event);
+        if (tables) cudaFree(tables);
         if (device) cudaFree(device);
         if (host) cudaFreeHost(host);
         if (previous != card) cudaSetDevice(previous);
+    }
+
+    int describe(std::span<const Range> ranges, Boundaries& groups) {
+        int total = 0;
+        for (size_t g = 0; g < ranges.size(); ++g) {
+            const auto& r = ranges[g];
+            if (r.count < 1 || r.count > Experts - total || !r.layout.bytes || r.layout.bytes > b.slot_bytes)
+                throw std::invalid_argument("invalid decode expert range");
+            const auto& f = r.layout;
+            for (int j = 0; j < r.count; ++j)
+                host->resident[total+j] = {r.device[j], uint16_t(f.n_ff), uint16_t(f.gu_row), uint16_t(f.d_row),
+                                           uint8_t(f.gu_type), uint8_t(f.d_type)};
+            total += r.count;
+            groups.end[g] = total;
+        }
+        return total;
+    }
+
+    void hits(Device* plan, std::span<const Range> ranges, Boundaries groups, int total, cudaStream_t stream) {
+        K::quantize_q8_1_rows(b.norm, 1, Hidden, b.quant, stream);
+#ifdef STRATA_MM2_IQ_PREFILL
+        if (std::all_of(ranges.begin(), ranges.end(), supports_mixed)) {
+            mixed_decode(plan->resident, total, b.ids, b.quant, b.scratch, b.parts, stream);
+            return;
+        }
+#endif
+        classify<<<1, 32, 0, stream>>>(plan, b.ids, groups, int(ranges.size()));
+        for (size_t g = 0; g < ranges.size(); ++g) {
+            const auto& r = ranges[g];
+            // A replacement never changes the number of slots in a group.
+            if (std::none_of(r.device.begin(), r.device.begin()+r.count, [](auto ptr){ return ptr != nullptr; }))
+                continue;
+            auto& hit = plan->hits[g];
+            K::native_expert_grouped(r.layout, hit.weights, b.indices, &hit.count, hit.rank, b.tokens,
+                                     Top, Top, b.quant, b.scratch, b.parts, stream, 2);
+        }
     }
 
     BatchMoe::Stats misses(std::span<const Range> ranges, const Boundaries& groups, cudaStream_t stream,
@@ -197,19 +236,7 @@ BatchMoe::Stats DecodeGraph::run(int layer, bool tiled, std::span<const Range> r
     auto& l = p.layers[layer];
     auto& dense = l.dense[tiled][cpu != nullptr];
     Boundaries groups{};
-    int total = 0;
-    for (size_t g = 0; g < ranges.size(); ++g) {
-        const auto& r = ranges[g];
-        if (r.count < 1 || r.count > Experts - total || !r.layout.bytes || r.layout.bytes > b.slot_bytes)
-            throw std::invalid_argument("invalid decode expert range");
-        // A cache swap may have replaced a pointer since the last token.
-        const auto& f = r.layout;
-        for (int j = 0; j < r.count; ++j)
-            p.host->resident[total+j] = {r.device[j], uint16_t(f.n_ff), uint16_t(f.gu_row), uint16_t(f.d_row),
-                                         uint8_t(f.gu_type), uint8_t(f.d_type)};
-        total += r.count;
-        groups.end[g] = total;
-    }
+    const int total = p.describe(ranges, groups);
     record(dense, stream, [&] {
         checked(cudaMemcpyAsync(p.device->resident, p.host->resident, total * sizeof(DecodeExpert),
                                 cudaMemcpyHostToDevice, stream));
@@ -218,23 +245,7 @@ BatchMoe::Stats DecodeGraph::run(int layer, bool tiled, std::span<const Range> r
         checked(cudaMemcpyAsync(p.host->ids, b.ids, Top * sizeof(int), cudaMemcpyDeviceToHost, stream));
     });
     record(l.resident, stream, [&] {
-        K::quantize_q8_1_rows(b.norm, 1, Hidden, b.quant, stream);
-#ifdef STRATA_MM2_IQ_PREFILL
-        if (std::all_of(ranges.begin(), ranges.end(), supports_mixed)) {
-            mixed_decode(p.device->resident, total, b.ids, b.quant, b.scratch, b.parts, stream);
-            return;
-        }
-#endif
-        classify<<<1, 32, 0, stream>>>(p.device, b.ids, groups, int(ranges.size()));
-        for (size_t g = 0; g < ranges.size(); ++g) {
-            const auto& r = ranges[g];
-            // A replacement never changes the number of slots in a group.
-            if (std::none_of(r.device.begin(), r.device.begin()+r.count, [](auto ptr){ return ptr != nullptr; }))
-                continue;
-            auto& hit = p.device->hits[g];
-            K::native_expert_grouped(r.layout, hit.weights, b.indices, &hit.count, hit.rank, b.tokens,
-                                     Top, Top, b.quant, b.scratch, b.parts, stream, 2);
-        }
+        p.hits(p.device, ranges, groups, total, stream);
     });
     // Only wait for the route. The second graph is already queued on the
     // same stream and processes hits independently of CPU dispatch.
@@ -243,5 +254,33 @@ BatchMoe::Stats DecodeGraph::run(int layer, bool tiled, std::span<const Range> r
     if (!dense.wait_ms(30000)) throw std::runtime_error("decode graph route timed out or failed");
     std::copy_n(p.host->ids, Top, selected);
     return p.misses(ranges, groups, stream, cpu);
+}
+
+void DecodeGraph::run_resident(int layer, bool tiled, std::span<const Range> ranges, cudaStream_t stream,
+                               const std::function<void()>& project, const std::function<void()>& residual) {
+    if (!impl_ || !stream || layer < 0 || layer >= Layers || ranges.empty() || ranges.size() > BatchMoe::MaxGroups)
+        throw std::invalid_argument("invalid resident graph arguments");
+    auto& p = *impl_;
+    auto& g = p.layers[layer].fixed[tiled];
+    if (!g.valid()) {
+        Boundaries groups{};
+        const int total = p.describe(ranges, groups);
+        for (int i = 0; i < total; ++i)
+            if (!p.host->resident[i].weights) throw std::invalid_argument("resident graph requires all experts");
+        // The regular graph shares a table and refreshes it after swaps.
+        // Each fixed graph reads its own immutable table on every replay.
+        if (!p.tables) checked(cudaMalloc(&p.tables, Layers * sizeof(Device)));
+        auto* plan = p.tables + layer;
+        checked(cudaMemcpy(plan->resident, p.host->resident, total * sizeof(DecodeExpert), cudaMemcpyHostToDevice));
+        record(g, stream, [&] {
+            project();
+            p.hits(plan, ranges, groups, total, stream);
+            const auto& b = p.b;
+            K::native_moe_combine_multi(b.parts, b.weights, nullptr, b.output, Hidden, Top, 1, stream);
+            residual();
+        });
+    }
+    std::string error;
+    if (!g.launch(stream, error)) throw std::runtime_error(error);
 }
 } // namespace mm2

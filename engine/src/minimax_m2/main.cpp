@@ -104,6 +104,7 @@ struct ExpertGroup {
 
 struct Layer {
     int card = 0;
+    bool fully_resident = true;
     std::vector<ExpertGroup> groups;
     std::vector<BatchMoe::Range> ranges;
     half* kv = nullptr;
@@ -216,7 +217,7 @@ struct Model {
     int cpu_workers = 0, cpu_percent = 0;
     size_t cpu_limit = 0;
     std::unique_ptr<CpuExperts> cpu_experts;
-    bool decode_graph = false;
+    bool decode_graph = false, resident_graph = false;
     bool balance_layers = false, kv8 = false, fast_attention = false, fast_experts = false, split_decode = false;
     int count_experts = Experts;
 #ifdef MM2_EXPERT_OFFSETS
@@ -524,6 +525,8 @@ void Model::load(const std::string& path, bool plan) {
                     }
         }
         host += c.host_bytes;
+        if (resident_graph && !c.host_bytes && count_experts == Experts)
+            std::cerr << "GPU " << d << " uses GPU-only expert routing for single-token decode\n";
         std::cerr << "GPU " << d << " layers [" << cuts[d] << "," << cuts[d + 1] << ") slots " << c.slots
                   << " GPU weights+KV " << double(c.gpu_bytes + c.fixed) / GiB << " GiB, CPU "
                   << double(c.host_bytes) / GiB << " GiB\n";
@@ -600,6 +603,7 @@ void Model::load(const std::string& path, bool plan) {
         for (int j = 0; j < group_count; ++j) {
             auto& bank = cards[l.card].banks[j];
             auto& group = l.groups[j];
+            l.fully_resident &= group.count == group.resident;
             pin(bank, group.host, (group.count - group.resident) * group.layout.bytes);
             const auto& map = bank.at(i);
             l.ranges.push_back({group.layout, map.device, map.host, group.count});
@@ -753,6 +757,12 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
             strata::ling32::gpu::alflb_route(c.logits, nullptr, l.f32("exp_probs_b.bias"), Experts, 1, 1, Top, 1.f, true,
                                              c.ids, c.weights, rows, s);
         };
+        // A fully resident layer never swaps slots. Its decode graph can
+        // consume the router output on device without the host scheduling misses.
+        if (graph && resident_graph && l.fully_resident && count_experts == Experts && trace.empty()) {
+            c.graph.run_resident(i, tiled, l.ranges, s, project, [&] { residual(c.x, c.tmp, s, 1); });
+            continue;
+        }
         auto* cpu = !prompt && rows == 1 ? cpu_experts.get() : nullptr;
         int* selected = c.selected.data();
         BatchMoe::Stats stats;
@@ -1147,6 +1157,10 @@ int main(int argc, char** argv) try {
             prompts.push_back(parse(arg));
     }
     std::ifstream file;
+#if !defined(MM2_EXPERT_OFFSETS) && !defined(MM2_CALIBRATION)
+    const char* fixed = std::getenv("STRATA_MM2_RESIDENT_GRAPH");
+    model.resident_graph = model.decode_graph && (!fixed || std::string_view(fixed) != "0");
+#endif
     require(!model.decode_graph || chat || plan, "--decode-graph requires chat, serve or plan");
     if (model.decode_graph) std::cerr << "CUDA graphs for single-token decode and resident experts\n";
     require(!model.cpu_percent || model.cpu_workers, "--cpu-expert-pct requires --cpu-experts");
