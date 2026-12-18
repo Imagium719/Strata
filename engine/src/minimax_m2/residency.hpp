@@ -14,6 +14,7 @@
 namespace mm2 {
 
 // One owner per card. Layer indices are global. Expert IDs stay unchanged across swaps.
+class Helpers;
 class Residency {
   public:
     struct Plan {
@@ -31,7 +32,8 @@ class Residency {
     ~Residency();
     void open(int first, const std::vector<Plan>& plans, bool adaptive, bool rp_cache = false);
     // The caller owns the pinned complements until the end of inference.
-    void bind_host(int layer, unsigned char* base, std::span<unsigned char* const> staging = {});
+    void bind_host(int layer, unsigned char* base, std::span<unsigned char* const> staging = {},
+                   std::span<const unsigned char> helpers = {});
     const Mapping& at(int layer) const { return layers_.at(layer - first_).map; }
     unsigned char* loading_device(int layer, int id) const { return const_cast<unsigned char*>(at(layer).device.at(id)); }
     unsigned char* loading_host(int layer, int id) const { return const_cast<unsigned char*>(at(layer).host.at(id)); }
@@ -41,7 +43,8 @@ class Residency {
 
     // Call after the last consumer of this layer's slots, on the stream joining all readers.
     // ids is the token-major host array of count * Top routes. Returns the number of swaps.
-    int observe(int layer, const int* ids, int count, cudaStream_t stream);
+    int observe(int layer, const int* ids, int count, cudaStream_t stream, Helpers* helpers = nullptr,
+                int* peer_swaps = nullptr);
 
   private:
     struct State {

@@ -149,11 +149,12 @@ struct DecodeGraph::Impl {
     }
 
     BatchMoe::Stats misses(std::span<const Range> ranges, const Boundaries& groups, cudaStream_t stream,
-                           CpuExperts* cpu) {
+                           CpuExperts* cpu, const BatchMoe::Partition* part) {
         struct Miss {
             int rank, group;
             const Byte* source;
         };
+        BatchMoe::Stats stats;
         Miss cold[Top];
         int count = 0;
         size_t bytes = 0;
@@ -161,6 +162,7 @@ struct DecodeGraph::Impl {
             const int id = host->ids[rank];
             if (id < 0 || id >= groups.end[ranges.size()-1]) throw std::runtime_error("invalid decode expert");
             if (host->resident[id].weights) continue;
+            if (part && part->skip(id)) { ++stats.peer; continue; }
             int g = 0;
             while (id >= groups.end[g]) ++g;
             auto src = ranges[g].host[id - (g ? groups.end[g-1] : 0)];
@@ -168,7 +170,6 @@ struct DecodeGraph::Impl {
             cold[count++] = {rank, g, src};
             bytes += ranges[g].layout.bytes;
         }
-        BatchMoe::Stats stats;
         stats.misses = count;
         if (cpu) {
             // Match BatchMoe's budget and priority even if router ranks are shuffled.
@@ -201,7 +202,8 @@ struct DecodeGraph::Impl {
                                      b.indices + m.rank, b.tokens, 1, 1, b.quant, b.scratch, b.parts, stream);
         }
         if (stats.cpu) cpu->finish(b.parts, stream);
-        K::native_moe_combine_multi(b.parts, b.weights, nullptr, b.output, Hidden, Top, 1, stream);
+        if (part && part->collect) part->collect(b.parts, stream);
+        K::native_moe_combine_multi(b.parts, b.weights, part ? part->partial : nullptr, b.output, Hidden, Top, 1, stream);
         return stats;
     }
 };
@@ -229,7 +231,7 @@ void DecodeGraph::init(const Buffers& buffers) {
 
 BatchMoe::Stats DecodeGraph::run(int layer, bool tiled, std::span<const Range> ranges, int* selected,
                                  cudaStream_t stream, CpuExperts* cpu, const std::function<void()>& project,
-                                 const std::function<void()>& ready) {
+                                 const std::function<void()>& ready, const BatchMoe::Partition* part) {
     if (!impl_ || !selected || !stream || layer < 0 || layer >= Layers || ranges.empty() ||
         ranges.size() > BatchMoe::MaxGroups) throw std::invalid_argument("invalid decode graph arguments");
     auto& p = *impl_;
@@ -255,7 +257,7 @@ BatchMoe::Stats DecodeGraph::run(int layer, bool tiled, std::span<const Range> r
     if (!dense.wait_ms(30000)) throw std::runtime_error("decode graph route timed out or failed");
     std::copy_n(p.host->ids, Top, selected);
     if (ready) ready();
-    return p.misses(ranges, groups, stream, cpu);
+    return p.misses(ranges, groups, stream, cpu, part);
 }
 
 void DecodeGraph::run_resident(int layer, bool tiled, std::span<const Range> ranges, cudaStream_t stream,

@@ -34,6 +34,10 @@ namespace strata::core {
 void set_peer_portable(bool on);
 bool peer_portable();
 
+// Check topology and copy a pattern in both directions before trusting a
+// peer link. False means use portable host buffers for this pair instead.
+bool connect_peer(int primary, int device);
+
 /// the entries one layer of a window can route (a window's rows x top-10): every array of the autonomous plan holds all of them
 inline constexpr int kPeerPlanCap = strata::kernels::kWindowMaxT * 10;
 struct PeerPlanDevice {

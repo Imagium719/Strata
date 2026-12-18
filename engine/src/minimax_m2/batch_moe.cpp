@@ -97,9 +97,10 @@ BatchMoe::Stats BatchMoe::run_split(const Range& low, const Range& high, const f
 }
 
 BatchMoe::Stats BatchMoe::run_groups(std::span<const Range> ranges, const float* x, const int* ids,
-                                     const float* weights, float* output, int rows, cudaStream_t stream, CpuExperts* cpu) {
+                                     const float* weights, float* output, int rows, cudaStream_t stream, CpuExperts* cpu,
+                                     const Partition* part) {
     if (cpu && rows != 1 && !cpu->prompt_limit()) throw std::invalid_argument("CPU prefill not enabled");
-    if (!weights || !output || !x || !stream || !ids || rows < 1 || rows > capacity_)
+    if (((!weights || !output) && !(part && part->here)) || !x || !stream || !ids || rows < 1 || rows > capacity_)
         throw std::invalid_argument("batch MoE: invalid arguments");
     if (ranges.empty() || ranges.size() > MaxGroups) throw std::invalid_argument("batch MoE: bad group count");
     const int N = int(ranges.size());
@@ -111,9 +112,13 @@ BatchMoe::Stats BatchMoe::run_groups(std::span<const Range> ranges, const float*
         length += ranges[g].count;
     }
     int count[Experts]{}, cursor[Experts];
+    Stats stats;
     for (int i = 0; i < rows * Top; ++i) {
         if (ids[i] < 0 || ids[i] >= length) throw std::out_of_range("batch MoE: invalid expert ID");
-        ++count[ids[i]];
+        if (part && part->skip(ids[i])) {
+            cursor[ids[i]] = -1;
+            ++stats.peer;
+        } else ++count[ids[i]];
     }
 
     // All precision groups share one upload queue. Spread resident work over
@@ -135,9 +140,8 @@ BatchMoe::Stats BatchMoe::run_groups(std::span<const Range> ranges, const float*
         cpu_left = total * cpu->percent() / 100;
         int seen[Experts]{};
         for (int i = 0; i < rows * Top; ++i)
-            if (count[ids[i]] <= Top) ranks[ids[i]][seen[ids[i]]++] = i;
+            if (count[ids[i]] && count[ids[i]] <= Top) ranks[ids[i]][seen[ids[i]]++] = i;
     }
-    Stats stats;
     for (int g = 0; g < N; ++g) {
         const auto& [layout, device, host, size] = ranges[g];
         if (layout.n_embd != Hidden || layout.n_ff <= 0 || layout.n_ff > Ffn || layout.n_ff % 256 ||
@@ -149,17 +153,19 @@ BatchMoe::Stats BatchMoe::run_groups(std::span<const Range> ranges, const float*
             if (device[id]) {
                 hits[g][resident[g]++] = id;
             } else {
-                if (!host[id]) throw std::runtime_error("batch MoE: missing expert blob");
+                auto* source = host[id];
+                if (!source && part && part->fetched) source = part->fetched[global];
+                if (!source) throw std::runtime_error("batch MoE: missing expert blob");
                 stats.misses += count[global];
                 if (cpu && layout.bytes <= cpu_left && count[global] <= std::max(1, cpu->prompt_limit()) &&
-                    cpu->accept_group(layout, host[id], {ranks[global], size_t(count[global])})) {
+                    cpu->accept_group(layout, source, {ranks[global], size_t(count[global])})) {
                     cpu_left -= layout.bytes;
                     cursor[global] = -1;
                     stats.cpu += count[global];
                     continue;
                 }
                 stats.bytes += layout.bytes;
-                sources[cold] = host[id];
+                sources[cold] = source;
                 misses[cold++] = id;
             }
         }
@@ -231,10 +237,10 @@ BatchMoe::Stats BatchMoe::run_groups(std::span<const Range> ranges, const float*
             cpu_->data[groups+k] = task.length;
         }
     }
-    if (entries + int(stats.cpu) != rows * Top) throw std::logic_error("batch MoE: incomplete entry plan");
+    if (entries + int(stats.cpu + stats.peer) != rows * Top) throw std::logic_error("batch MoE: incomplete entry plan");
     const int indices = groups + jobs*(transfers+1);
     for (int i = 0; i < rows * Top; ++i) {
-        if (stats.cpu && cursor[ids[i]] < 0) continue;
+        if ((stats.cpu || stats.peer) && cursor[ids[i]] < 0) continue;
         int p = cursor[ids[i]]++;
         cpu_->data[indices+p] = i;
         cpu_->data[indices+entries+p] = i / Top;
@@ -277,8 +283,10 @@ BatchMoe::Stats BatchMoe::run_groups(std::span<const Range> ranges, const float*
     }
     // The GPU work is already in flight. CPU results fill only the skipped
     // rank slots and the same GPU reduction still applies the router weights.
+    if (part && part->here) return stats;
     if (cpu && stats.cpu) cpu->finish(parts_, stream);
-    K::native_moe_combine_multi(parts_, weights, nullptr, output, Hidden, Top, rows, stream);
+    if (part && part->collect) part->collect(parts_, stream);
+    K::native_moe_combine_multi(parts_, weights, part ? part->partial : nullptr, output, Hidden, Top, rows, stream);
     return stats;
 }
 } // namespace mm2

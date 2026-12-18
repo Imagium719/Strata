@@ -11,6 +11,7 @@
 #include "layer_split.hpp"
 #include "lookup.hpp"
 #include "file_tier.hpp"
+#include "helpers.hpp"
 #include <bitset>
 #include "kv_storage.hpp"
 #include "ling32_kernels.hpp"
@@ -103,7 +104,7 @@ struct Tensor {
 
 struct ExpertGroup {
     K::NativeExpertLayout layout{};
-    int count = 0, resident = 0;
+    int count = 0, resident = 0, first_id = 0, remote = 0;
     Byte* host = nullptr;
     std::vector<int> initial;
     FileTier::Triplet offsets{}, sizes{};
@@ -126,8 +127,9 @@ struct Layer {
 // Count physical reads separately from cache lookups (a prompt may reuse a blob).
 struct Counters {
     size_t misses = 0, uploads = 0, bytes = 0, swaps = 0, exchange = 0, cpu = 0;
-    size_t file_blobs = 0, file_bytes = 0;
+    size_t file_blobs = 0, file_bytes = 0, peer = 0;
     void merge(const Counters& v) {
+        peer += v.peer;
         file_blobs += v.file_blobs;
         file_bytes += v.file_bytes;
         misses += v.misses;
@@ -238,6 +240,8 @@ struct Model {
     int outputs() const { return std::max(parallel, suffix ? lookup_t : 1); }
     size_t vram_cap = 0, host_cap = size_t(-1);
     int file_prefetch = 0;
+    HelperConfig helper_config;
+    std::unique_ptr<Helpers> helpers;
     int cpu_workers = 0, cpu_percent = 0, cpu_prefill = 0;
     bool auto_workers = false, auto_cpu = false;
     double pcie_fraction = -1;
@@ -386,8 +390,11 @@ void Model::load(const std::string& path, bool plan) {
             if (layer < 0) footprint[current_layer].mandatory += bytes + pad;
         } else if (layer < 0) cards[card].fixed += bytes + pad;
     };
-    GPU(cudaGetDeviceCount(&n_cards));
-    require(n_cards >= 1 && n_cards <= MaxCards, "select one to six GPUs with CUDA_VISIBLE_DEVICES");
+    int visible = 0;
+    GPU(cudaGetDeviceCount(&visible));
+    n_cards = helper_config.configure(visible);
+    require(n_cards == visible || (mixed && !cache_order.empty() && !study && tensor_map.empty()),
+            "helpers require an RP pack with --cache-order");
     // Retain the measured split on the original mixed-card host. Equal-size
     // cards can use balanced layer counts, including one card with all layers.
     if (n_cards != MaxCards)
@@ -445,6 +452,7 @@ void Model::load(const std::string& path, bool plan) {
                             gate->shape[2] <= uint64_t(count_experts - offset), "invalid precision group");
                 const uint64_t n = gate->shape[2], channels = gate->shape[1];
                 group.count = int(n);
+                group.first_id = offset;
                 offset += group.count;
                 require((j ? channels >= width : channels == width) && channels <= Ffn && channels % 256 == 0,
                         "invalid group width");
@@ -500,6 +508,9 @@ void Model::load(const std::string& path, bool plan) {
     // Leave the larger interactive budget in place for other modes and clients.
     const size_t Reserve = capture_pipeline ? 192 * MiB : (448 - std::min(capacity, 256) * 96 / 256) * MiB;
     size_t host = 0, host_kv = 0;
+    if (n_cards < visible)
+        helpers = std::make_unique<Helpers>(helper_config, n_cards, visible, capacity, biggest,
+                                            fast_experts, MM2_BUILD_ARCH);
     std::vector<size_t> budgets(n_cards);
     for (int d = 0; d < n_cards; d++) {
         Card& c = cards[d];
@@ -534,6 +545,7 @@ void Model::load(const std::string& path, bool plan) {
                 room -= 640 * MiB;
             }
         }
+        if (helpers) c.fixed += helpers->gpu_bytes();
         require(room > c.fixed + Reserve, "not enough GPU memory for dense tensors");
         budgets[d] = room - c.fixed - Reserve;
     }
@@ -613,6 +625,28 @@ void Model::load(const std::string& path, bool plan) {
                       << " budget=" << budgets[d] << " bytes=" << c.gpu_bytes << " slots=" << c.slots << "\n";
     }
     size_t file_buffers = 0;
+    if (helpers) {
+        int remote = 0;
+        const size_t before = host;
+        for (auto [i, e] : priority) {
+            auto& l = layers[i];
+            for (auto& g : l.groups) {
+                const int id = e-g.first_id;
+                if (id >= g.count) continue;
+                if (std::find(g.initial.begin(), g.initial.end(), id) == g.initial.end() &&
+                    helpers->claim(i, e, g.layout.bytes)) {
+                    host -= g.layout.bytes;
+                    cards[l.card].host_bytes -= g.layout.bytes;
+                    ++g.remote;
+                    ++remote;
+                }
+                break;
+            }
+        }
+        file_buffers += helpers->host_bytes();
+        std::cerr << "helper experts=" << remote << " bytes=" << before-host
+                  << " host_buffers=" << file_buffers << " partial_sums=" << helper_config.reduce << "\n";
+    }
     if (host > host_cap) {
         size_t used = 0;
         // One global order and one global RAM cap. Two stages need not own
@@ -621,6 +655,7 @@ void Model::load(const std::string& path, bool plan) {
             auto& l = layers[i];
             const int d = l.card;
             auto& c = cards[d];
+            if (helpers && helpers->owners(i)[e]) continue;
             int id = e;
             for (auto& g : l.groups) {
                 if (id >= g.count) { id -= g.count; continue; }
@@ -662,6 +697,7 @@ void Model::load(const std::string& path, bool plan) {
         return;
     }
     require(free_host > minimum, "insufficient available RAM including headroom");
+    if (helpers) helpers->open();
     for (int d = 0; d < n_cards; ++d) {
         GPU(cudaSetDevice(d));
         auto& c = cards[d];
@@ -727,7 +763,7 @@ void Model::load(const std::string& path, bool plan) {
             auto& bank = cards[l.card].banks[j];
             auto& group = l.groups[j];
             l.fully_resident &= group.count == group.resident;
-            const size_t bytes = (group.count - group.resident - group.file.count()) * group.layout.bytes;
+            const size_t bytes = (group.count - group.resident - group.remote - group.file.count()) * group.layout.bytes;
             require(available() > bytes + 3 * GiB, "low RAM before pinning expert buffer");
             if (bytes) GPU(cudaMallocHost(&group.host, bytes));
             std::vector<Byte*> staging;
@@ -736,7 +772,8 @@ void Model::load(const std::string& path, bool plan) {
                 for (int id = 0; id < group.count; ++id)
                     if (group.file[id]) staging[id] = cards[l.card].file->staging(i, first_id+id);
             }
-            bank.bind_host(i, group.host, staging);
+            auto owners = helpers ? helpers->owners(i).subspan(first_id, group.count) : std::span<const Byte>{};
+            bank.bind_host(i, group.host, staging, owners);
             first_id += group.count;
             const auto& map = bank.at(i);
             l.ranges.push_back({group.layout, map.device, map.host, group.count});
@@ -765,7 +802,12 @@ void Model::load(const std::string& path, bool plan) {
             auto& bank = c.banks[t->group];
             for (size_t b = 0; b < n; b += width) {
                 int id = (p + b) / width;
-                if (layers[t->layer].groups[t->group].file[id]) continue;
+                auto& group = layers[t->layer].groups[t->group];
+                if (group.file[id]) continue;
+                if (helpers && helpers->owners(t->layer)[id + group.first_id]) {
+                    helpers->upload(t->layer, id + group.first_id, t->role_offset, buffer+b, width);
+                    continue;
+                }
                 auto gpu = bank.loading_device(t->layer, id);
                 if (gpu)
                     GPU(cudaMemcpyAsync(gpu + t->role_offset, buffer + b, width, cudaMemcpyHostToDevice, c.stream));
@@ -895,7 +937,9 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
     } else
         GPU(cudaMemcpyAsync(c.x, bridge, bytes, cudaMemcpyHostToDevice, s));
 
-    bool use_fast_projections = fast_projections;
+    // The prompt TC reduction rounds differently from single-row MMVQ.
+    // Keep the MMVQ order for speculative and concurrent decode as well.
+    bool use_fast_projections = fast_projections && prompt;
     bool graph = decode_graph && !group && active_slot == 0 && !prompt && rows == 1 && !req && !window && !routes;
     const int short_limit = short_decode_limit(mode, split_decode);
     const bool tiled = pos >= short_limit;
@@ -966,13 +1010,18 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
         }
         int* selected = c.selected.data();
         BatchMoe::Stats stats;
+        BatchMoe::Partition partition;
         auto fetch_experts = [&] {
-            auto file = c.file->load(i, selected, rows);
-            c.stats.file_blobs += file.blobs;
-            c.stats.file_bytes += file.bytes;
+            if (helpers) helpers->begin(partition, i, d, l.ranges, c.norm, c.weights, selected, rows, prompt);
+            if (c.file) {
+                auto file = c.file->load(i, selected, rows);
+                c.stats.file_blobs += file.blobs;
+                c.stats.file_bytes += file.bytes;
+            }
         };
         if (graph) {
-            if (c.file) stats = c.graph.run(i, tiled, l.ranges, selected, s, cpu, project, fetch_experts);
+            if (c.file || helpers)
+                stats = c.graph.run(i, tiled, l.ranges, selected, s, cpu, project, fetch_experts, &partition);
             else stats = c.graph.run(i, tiled, l.ranges, selected, s, cpu, project);
         } else {
             project();
@@ -981,7 +1030,7 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
             if (routes || (req && req->wants_routes()))
                 GPU(cudaMemcpyAsync(c.gates.data(), c.weights, rows * Top * sizeof(float), cudaMemcpyDeviceToHost, s));
             GPU(cudaStreamSynchronize(s));
-            if (c.file) fetch_experts();
+            if (c.file || helpers) fetch_experts();
         }
         if (!group) plane.commit(mode, stride, base + pos, rows);
         if (count_experts < Experts)
@@ -1008,8 +1057,10 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
             }
         }
         const auto& layout = l.groups[0].layout;
-        if (graph || rows > 1 || l.groups.size() > 1 || cpu) {
-            if (!graph) stats = c.moe.run_groups(l.ranges, c.norm, selected, c.weights, c.tmp, rows, s, cpu);
+        if (graph || rows > 1 || l.groups.size() > 1 || cpu || helpers) {
+            if (!graph) stats = c.moe.run_groups(l.ranges, c.norm, selected, c.weights, c.tmp, rows, s, cpu,
+                                                 helpers ? &partition : nullptr);
+            c.stats.peer += stats.peer;
             c.stats.cpu += stats.cpu;
             c.stats.misses += stats.misses;
             c.stats.uploads += stats.uploads;
@@ -1037,8 +1088,9 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
                                      c.scratch, c.parts, s);
             K::native_moe_combine(c.parts, c.weights, nullptr, c.tmp, Hidden, Top, s);
         }
+        int peer_swaps = helper_config.swaps();
         for (size_t j = 0; j < l.groups.size(); ++j) {
-            int swaps = c.banks[j].observe(i, selected, rows, s);
+            int swaps = c.banks[j].observe(i, selected, rows, s, helpers.get(), &peer_swaps);
             c.stats.swaps += swaps;
             c.stats.exchange += swaps * l.groups[j].layout.bytes;
         }
@@ -1296,6 +1348,9 @@ int number(const std::string& text, int low, int high) {
 }
 #include "study.inc"
 #include "chat.inc"
+#ifdef MM2_CALIBRATION
+#include "slot_check.inc"
+#endif
 } // namespace mm2
 
 int main(int argc, char** argv) try {
@@ -1313,7 +1368,14 @@ int main(int argc, char** argv) try {
     bool plan = std::string(argv[2]) == "--plan", compare = false;
     bool serve = std::string(argv[1]) == "--serve";
     require(!serve || (argc >= 4 && std::string(argv[2]) == "--model"), "expected --serve --model MODEL");
-    bool chat = serve || std::string(argv[2]) == "--chat";
+    int check_steps = 0;
+#ifdef MM2_CALIBRATION
+    if (!serve && std::string(argv[2]) == "--check-slots") {
+        require(argc > 3, "--check-slots expects a step count");
+        check_steps = number(argv[3], 1, ChatLimit-1);
+    }
+#endif
+    bool chat = check_steps || serve || std::string(argv[2]) == "--chat";
     Model model;
     model.study = std::string(argv[2]) == "--study";
     int limit = (plan || model.study || chat) ? 0 : number(argv[2], 0, Context);
@@ -1324,7 +1386,7 @@ int main(int argc, char** argv) try {
         require(ids.size() + std::max(limit - 1, 0) <= Context, "context exceeds 4096");
         return ids;
     };
-    for (int i = serve ? 4 : 3; i < argc; i++) {
+    for (int i = serve || check_steps ? 4 : 3; i < argc; i++) {
         std::string arg = argv[i];
         auto value = [&]() -> std::string {
             require(i + 1 < argc, "missing value for " + arg);
@@ -1394,6 +1456,26 @@ int main(int argc, char** argv) try {
             model.fast_experts = true;
         } else if (arg == "--fast-attention") {
             model.fast_attention = true;
+        } else if (arg.starts_with("--expert-cache-device")) {
+            const int id = number(arg.substr(std::string("--expert-cache-device").size()), 1, MaxCards-1);
+            const auto limit = value();
+            model.helper_config.slots[id] = limit == "auto" ? -1 : number(limit, 1, Layers*Experts);
+        } else if (arg == "--expert-cache-remote-placement") {
+            const auto placement = value();
+            require(placement == "stripe" || placement == "layer", "invalid helper placement");
+            model.helper_config.by_layer = placement == "layer";
+        } else if (arg == "--remote-expert-opt") {
+            model.helper_config.reduce = true;
+        } else if (arg == "--peer-device") {
+            model.helper_config.peer = number(value(), 1, MaxCards-1);
+        } else if (arg == "--peer-reserve-mib") {
+            model.helper_config.reserve_mib = number(value(), 0, 1048576);
+        } else if (arg == "--peer-slots") {
+            model.helper_config.peer_slots = number(value(), 0, Layers*Experts);
+        } else if (arg == "--peer-prefill-rows") {
+            model.helper_config.prefill_rows = number(value(), -1, Top*MaxBatch);
+        } else if (arg == "--peer-adapt-swaps") {
+            model.helper_config.adapt = number(value(), -1, Experts);
         } else if (arg == "--host-expert-mib") {
             model.host_cap = MiB * number(value(), 0, 1048576);
         } else if (arg == "--file-prefetch") {
@@ -1449,7 +1531,11 @@ int main(int argc, char** argv) try {
     const char* fixed = std::getenv("STRATA_MM2_RESIDENT_GRAPH");
     model.resident_graph = model.decode_graph && (!fixed || std::string_view(fixed) != "0");
 #endif
-    require(model.parallel == 1 || ((serve || plan) && !model.study && !model.capture_context &&
+#ifdef MM2_CALIBRATION
+    if (check_steps) model.resident_graph = model.decode_graph;
+#endif
+    require(!check_steps || check_steps < model.stride, "slot check exceeds the context");
+    require(model.parallel == 1 || ((serve || plan || check_steps) && !model.study && !model.capture_context &&
                 model.capacity >= model.parallel), "--parallel needs --serve and --prefill-batch at least the slot count");
     require(!model.suffix || ((serve || plan) && model.capacity >= model.lookup_t),
             "--suffix-draft needs --serve and --prefill-batch at least --lookup-max-t");
@@ -1525,6 +1611,12 @@ int main(int argc, char** argv) try {
     }
     if (model.host_cap == size_t(-1)) std::cerr << "GGUF files closed. Starting inference.\n";
     else std::cerr << "Loader finished. File-tier weights stay mapped during inference.\n";
+#ifdef MM2_CALIBRATION
+    if (check_steps) {
+        check_slots(model, check_steps);
+        return 0;
+    }
+#endif
     if (chat) {
         require(!serve || model.eos == 200020, "M2.7 server expects EOS 200020");
         chat_loop(model, serve);

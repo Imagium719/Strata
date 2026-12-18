@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <span>
+#include <functional>
 
 namespace mm2 {
 class CpuExperts;
@@ -15,7 +16,19 @@ struct BatchMoe {
         size_t misses = 0;  // token/expert pairs that use host weights
         size_t uploads = 0; // distinct host experts
         size_t bytes = 0;
+        size_t peer = 0;
         size_t cpu = 0; // token/expert misses evaluated in host memory
+    };
+
+    // Owner 0 is the layer GPU. Helpers write only their own unweighted
+    // entries in the original token/rank order and skip the final reduction.
+    struct Partition {
+        const unsigned char* owners = nullptr;
+        int here = 0;
+        const float* partial = nullptr;
+        const unsigned char* const* fetched = nullptr;
+        std::function<void(float*, cudaStream_t)> collect;
+        bool skip(int id) const { return owners && owners[id] != here; }
     };
 
     BatchMoe() = default;
@@ -46,7 +59,8 @@ struct BatchMoe {
     Stats run_split(const Range& low, const Range& high, const float* x, const int* ids, const float* weights,
                     float* output, int rows, cudaStream_t stream);
     Stats run_groups(std::span<const Range> ranges, const float* x, const int* ids, const float* weights,
-                     float* output, int rows, cudaStream_t stream, CpuExperts* cpu = nullptr);
+                     float* output, int rows, cudaStream_t stream, CpuExperts* cpu = nullptr,
+                     const Partition* part = nullptr);
 
   private:
     struct Plan;

@@ -44,4 +44,10 @@ void decode_attention(const float* q, const float* k, const float* v, half* cach
                       int short_limit, bool tiled, float* rotated_q = nullptr);
 void residual(float* x, const float* y, cudaStream_t stream, int rows = 1);
 void gate(const float* x, const float* matrix, float* logits, cudaStream_t stream);
+// Transfer only the selected ranks. With partial sums a decode helper
+// returns one vector and the layer GPU adds it after its own reduction.
+void pack_peer(const float* parts, const int* indices, int count, float* packed, const float* weights,
+               cudaStream_t stream);
+void unpack_peer(const float* packed, const int* indices, int count, float* parts, float* partial,
+                 int helpers, cudaStream_t stream);
 } // namespace mm2

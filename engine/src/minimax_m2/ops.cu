@@ -194,4 +194,41 @@ void residual(float* x, const float* y, cudaStream_t s, int rows) {
 void gate(const float* x, const float* matrix, float* logits, cudaStream_t s) {
     router_dot<<<Experts, Threads, 0, s>>>(x, matrix, logits);
 }
+
+namespace {
+__global__ void peer_gather(const float* parts, const int* idx, int count, float* dst, const float* weights) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (weights) {
+        float sum = 0.f;
+        for (int i = 0; i < count; ++i) sum += weights[idx[i]] * parts[idx[i]*Hidden + col];
+        dst[col] = sum;
+    } else {
+        const int i = blockIdx.y;
+        dst[i*Hidden + col] = parts[idx[i]*Hidden + col];
+    }
+}
+
+__global__ void peer_scatter(const float* packed, const int* idx, float* parts, float* partial, int helpers) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x, i = blockIdx.y;
+    parts[idx[i]*Hidden + col] = partial ? 0.f : packed[i*Hidden + col];
+    if (!i && partial) {
+        float sum = packed[col];
+        for (int j = 1; j < helpers; ++j) sum += packed[j*Hidden + col];
+        partial[col] = sum;
+    }
+}
+} // namespace
+
+void pack_peer(const float* parts, const int* indices, int count, float* packed, const float* weights,
+               cudaStream_t stream) {
+    static_assert(Hidden % 256 == 0);
+    peer_gather<<<dim3(Hidden/256, weights ? 1 : count), 256, 0, stream>>>(parts, indices, count, packed, weights);
+    if (auto err = cudaGetLastError(); err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
+}
+void unpack_peer(const float* packed, const int* indices, int count, float* parts, float* partial,
+                 int helpers, cudaStream_t stream) {
+    peer_scatter<<<dim3(Hidden/256, count), 256, 0, stream>>>(packed, indices, parts, partial, helpers);
+    if (auto err = cudaGetLastError(); err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
+}
+
 } // namespace mm2

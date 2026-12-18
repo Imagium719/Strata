@@ -224,6 +224,8 @@ void chat_loop(Model& model, bool serve) {
                   << " decode_bytes=" << stats.bytes << " decode_swaps=" << stats.exchange;
         if (lookup) std::cerr << " drafts_accepted=" << accepted << " drafts_offered=" << offered
                               << " verified=" << verified;
+        if (stats.peer || prompt_stats.peer)
+            std::cerr << " prompt_peer=" << prompt_stats.peer << " decode_peer=" << stats.peer;
         if (stats.file_blobs || prompt_stats.file_blobs)
             std::cerr << " prompt_file_blobs=" << prompt_stats.file_blobs << " prompt_file_bytes=" << prompt_stats.file_bytes
                       << " decode_file_blobs=" << stats.file_blobs << " decode_file_bytes=" << stats.file_bytes;
@@ -235,11 +237,11 @@ void chat_loop(Model& model, bool serve) {
             // A streamed miss is already in lookups. Strata reserves offloaded
             // for routes that bypass this cache entirely (e.g. peer compute).
             // All rows actually computed, including the tail of a rejected window.
-            const size_t lookups = size_t(verified)*Top*Layers;
+            const size_t lookups = size_t(verified)*Top*Layers - stats.peer;
             std::cout << "DONE " << made << " " << n << " " << prompt_ms << " " << decode_ms << " " << reason
                       << " " << accepted << " " << offered << " " << start << " " << lookups-stats.misses << " " << lookups
                       << " " << stats.uploads - std::min(stats.uploads, stats.file_blobs) << " " << stats.file_blobs
-                      << " " << stats.file_bytes/1.e6 << " " << read-start << " 0 chunk=" << model.capacity
+                      << " " << stats.file_bytes/1.e6 << " " << read-start << " " << stats.peer << " chunk=" << model.capacity
                       << " experts_streamed=" << prompt_stats.uploads << std::endl;
             if (admission) std::cout << "BADM " << slot << " " << continuing << std::endl;
         } else std::cout << "END " << reason << std::endl;

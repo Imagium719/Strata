@@ -80,6 +80,40 @@ class MiniMax(unittest.TestCase):
             with self.assertRaises(ValueError):
                 launcher.config(a)
 
+    def test_memory_tiers_and_batch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name in ("rp.m2rp", "priority.order", "tokenizer.json", "chat_template.jinja"):
+                (root / name).touch()
+            data = dict(model="rp.m2rp", order="priority.order", name="rp", file_bytes=0, context=8192)
+            (root / "model.json").write_text(json.dumps(data), encoding="utf-8")
+            parser = argparse.ArgumentParser()
+            launcher.add_parser(parser.add_subparsers())
+
+            def config(*opts):
+                args = parser.parse_args(["minimax-m2", "--model-path", folder, "--gpu", "2,4,3,5", *opts])
+                return launcher.config(args)
+
+            cfg = config("--parallel", "2", "--host-expert-mib", "128", "--file-prefetch", "12",
+                         "--expert-cache-device2", "auto", "--expert-cache-device3", "3500",
+                         "--expert-cache-remote-placement", "layer", "--kv", "k8v4", "--kv-resident", "2048")
+            args = server.engine_args(cfg)
+            self.assertEqual(cfg["gpu"], [2, 4, 3, 5])
+            for attr, value in (("parallel", "2"), ("host-expert-mib", "128"), ("file-prefetch", "12"),
+                                ("expert-cache-device2", "auto"), ("expert-cache-device3", "3500"),
+                                ("expert-cache-remote-placement", "layer"), ("kv", "k8v4"), ("kv-resident", "2048")):
+                self.assertEqual(args[args.index("--"+attr)+1], value)
+            self.assertNotIn("--kv8", args)
+            cfg = config("--peer-device", "3", "--peer-prefill-rows", "0", "--suffix-draft", "5")
+            self.assertIn("--peer-prefill-rows", cfg["args"])
+            self.assertIn("--suffix-draft", cfg["args"])
+            for opts in (["--parallel", "9"], ["--parallel", "2", "--slot-save-path", folder],
+                         ["--file-prefetch", "4"], ["--expert-cache-device2", "auto"], ["--peer-device", "2"],
+                         ["--peer-device", "3", "--expert-cache-device3", "auto"], ["--suffix-draft", "2"],
+                         ["--kv-resident", "16384"], ["--peer-adapt-swaps", "1"], ["--remote-expert-opt"]):
+                with self.subTest(opts=opts), self.assertRaises(ValueError):
+                    config(*opts)
+
     def test_native_tools(self):
         lookup = {"name": "lookup", "parameters": {"type": "object", "properties": {
             "city": {"type": "string"}, "n": {"type": "integer"}, "ids": {"type": "array"}}}}

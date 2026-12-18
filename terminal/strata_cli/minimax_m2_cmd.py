@@ -21,6 +21,16 @@ def add_parser(sp):
     p.add_argument("--kv-resident", type=int, metavar="TOKENS",
                    help="VRAM budget for KV in equivalent tokens. Stream whole layers beyond it from RAM")
     p.add_argument("--prefill-batch", type=int, default=1024, help="tokens per prompt chunk")
+    p.add_argument("--peer-device", type=int, help="use the last GPU in --gpu as a peer (zero-based position)")
+    p.add_argument("--peer-slots", type=int, default=0, help="peer expert limit, 0 to fill available space")
+    p.add_argument("--peer-reserve-mib", type=int, default=600, help="free VRAM to keep per helper")
+    p.add_argument("--peer-prefill-rows", type=int, default=-1, help="maximum peer prompt rows per layer, -1 for all")
+    p.add_argument("--peer-adapt-swaps", type=int, default=-1, help="adaptive peer swaps per layer, 0 to disable")
+    for index in range(1, 6):
+        p.add_argument(f"--expert-cache-device{index}", type=_workers, metavar="N|auto",
+                       help=f"use GPU at position {index} in --gpu for helper experts")
+    p.add_argument("--expert-cache-remote-placement", choices=("stripe", "layer"), default="stripe")
+    p.add_argument("--remote-expert-opt", action="store_true", help="reduce helper results before copying decode rows")
     p.add_argument("--host-expert-mib", type=int, help="pinned expert budget, read colder weights from the RP file")
     p.add_argument("--file-prefetch", type=int, metavar="K", help="use next-layer router lookahead for K experts")
     p.add_argument("--vram-mib", type=int, help="optional per-card VRAM cap")
@@ -128,6 +138,38 @@ def config(a):
         if a.prefill_pipe != "auto" and not 1 <= a.prefill_pipe <= 1048576:
             raise ValueError("--prefill-pipe expects auto or 1..1048576")
         args.extend(["--prefill-pipe", str(a.prefill_pipe)])
+    helpers = {i: v for i in range(1, 6) if (v := getattr(a, f"expert_cache_device{i}")) is not None}
+    if a.peer_device is not None:
+        if a.peer_device < 1 or a.peer_device != len(gpu)-1 or helpers or a.remote_expert_opt:
+            raise ValueError("--peer-device must be the last position in --gpu, separate from helper caches")
+        args.extend(["--peer-device", str(a.peer_device)])
+        for key, lo, hi, default in (("peer_slots", 0, 15872, 0), ("peer_prefill_rows", -1, 8192, -1),
+                                     ("peer_adapt_swaps", -1, 256, -1)):
+            v = getattr(a, key)
+            flag = "--" + key.replace("_", "-")
+            if not lo <= v <= hi:
+                raise ValueError(f"{flag} expects {lo}..{hi}")
+            if v != default:
+                args.extend([flag, str(v)])
+    elif a.peer_slots or a.peer_prefill_rows != -1 or a.peer_adapt_swaps != -1:
+        raise ValueError("peer limits need --peer-device")
+    if helpers:
+        if len(helpers) > 3 or list(helpers) != list(range(len(gpu)-len(helpers), len(gpu))):
+            raise ValueError("put up to three helpers at the end of --gpu")
+        for i, v in helpers.items():
+            if v != "auto" and not 1 <= v <= 15872:
+                raise ValueError("helper cache expects auto or 1..15872")
+            args.extend([f"--expert-cache-device{i}", str(v)])
+        if a.expert_cache_remote_placement != "stripe":
+            args.extend(["--expert-cache-remote-placement", a.expert_cache_remote_placement])
+        if a.remote_expert_opt:
+            args.append("--remote-expert-opt")
+    elif a.remote_expert_opt or a.expert_cache_remote_placement != "stripe":
+        raise ValueError("helper options need --expert-cache-deviceN")
+    if a.peer_reserve_mib != 600:
+        if not 0 <= a.peer_reserve_mib <= 1048576 or (not helpers and a.peer_device is None):
+            raise ValueError("--peer-reserve-mib expects 0..1048576 with a helper or peer")
+        args.extend(["--peer-reserve-mib", str(a.peer_reserve_mib)])
     if a.host_expert_mib is not None:
         if not 0 <= a.host_expert_mib <= 1048576:
             raise ValueError("--host-expert-mib expects 0..1048576 MiB")
