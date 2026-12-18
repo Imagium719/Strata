@@ -2,6 +2,7 @@
 #include "residency.hpp"
 #include "strata/core/expert_source.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <iostream>
 #include <stdexcept>
@@ -26,6 +27,17 @@ int main() {
         tier.add(3, 200, {10122, 341, 789}, {32, 32, 32});
         tier.add(4, 1, {214, 412, 967}, {64, 64, 64});
         check(tier.total_bytes() == 800 && tier.staging_bytes() == 608);
+        int routes[] = {1, 200, 2, 3, 4, 5, 6, 200};
+        // The last ID is the zero-weight duplicate left by expert pruning.
+        float gates[] = {.05f, .15f, .40f, .15f, .10f, .10f, .05f, 0.f};
+        std::bitset<Experts> omitted;
+        check(!tier.turbo(3, routes, gates, 1.f, omitted) && omitted.none());
+        check(tier.turbo(3, routes, gates, .90f, omitted));
+        check(omitted.count() == 1 && omitted[1] && !gates[0] && !gates[7]);
+        check(std::abs(gates[1] - .15f/.95f) < 1.e-6f);
+        check(tier.turbo(3, routes, gates, .75f, omitted));
+        check(omitted.count() == 2 && omitted[200] && !gates[1]);
+        check(std::abs(gates[2] - .5f) < 1.e-6f);
         tier.open(path);
         check(!tier.staging(3, 2) && tier.staging(4, 1) == tier.staging(3, 1));
         float* router = nullptr;

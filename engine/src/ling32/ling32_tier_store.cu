@@ -2,6 +2,7 @@
 #include "ling32_tier_store.hpp"
 
 #include "strata/core/dma_batch.hpp"
+#include "strata/core/turbo_ssd.hpp"
 #include "strata/platform/direct_file.hpp"
 #include "ling32_cpu_expert.hpp"
 #include "ling32_trace.hpp"
@@ -1616,9 +1617,7 @@ struct ExpertStore::Impl {
                 if (ssd_cold) missing.push_back(static_cast<int>(i)); else covered += mass[i];
             }
             if (!missing.empty() && tot > 0) {
-                std::sort(missing.begin(), missing.end(), [&](int a, int b) { return mass[static_cast<size_t>(a)] > mass[static_cast<size_t>(b)]; });
-                size_t keep = 0;   // fetched anyway: highest weight first until the covered mass reaches the threshold
-                while (covered < static_cast<double>(turbo_thr) * tot && keep < missing.size()) covered += mass[static_cast<size_t>(missing[keep++])];
+                const size_t keep = strata::core::cover_missing(missing, mass, tot, turbo_thr, covered);
                 if (keep < missing.size()) {
                     std::vector<char> skip(items.size(), 0);
                     for (size_t q = keep; q < missing.size(); ++q) skip[static_cast<size_t>(missing[q])] = 1;

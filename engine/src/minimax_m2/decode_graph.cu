@@ -46,6 +46,7 @@ struct Boundaries {
 struct Host {
     DecodeExpert resident[Experts];
     int ids[Top];
+    float weights[Top];
 };
 struct Device {
     DecodeExpert resident[Experts];
@@ -167,6 +168,13 @@ struct DecodeGraph::Impl {
                 continue;
             }
             if (part && part->skip(id)) { ++stats.peer; continue; }
+            // The Ling router reuses the best ID for a pruned rank. Never
+            // send its slab for a second time when that expert is cold.
+            if (b.host_weights && !b.host_weights[rank]) {
+                checked(cudaMemsetAsync(b.parts + rank*Hidden, 0, Hidden*sizeof(float), stream));
+                ++stats.skipped;
+                continue;
+            }
             int g = 0;
             while (id >= groups.end[g]) ++g;
             auto src = ranges[g].host[id - (g ? groups.end[g-1] : 0)];
@@ -249,6 +257,8 @@ BatchMoe::Stats DecodeGraph::run(int layer, bool tiled, std::span<const Range> r
                                 cudaMemcpyHostToDevice, stream));
         project();
         if (cpu) cpu->stage_input(b.norm, stream);
+        if (b.host_weights)
+            checked(cudaMemcpyAsync(p.host->weights, b.weights, Top * sizeof(float), cudaMemcpyDeviceToHost, stream));
         checked(cudaMemcpyAsync(p.host->ids, b.ids, Top * sizeof(int), cudaMemcpyDeviceToHost, stream));
     });
     record(l.resident, stream, [&] {
@@ -260,6 +270,7 @@ BatchMoe::Stats DecodeGraph::run(int layer, bool tiled, std::span<const Range> r
     if (!dense.launch(stream, error) || !l.resident.launch(stream, error)) throw std::runtime_error(error);
     if (!dense.wait_ms(30000)) throw std::runtime_error("decode graph route timed out or failed");
     std::copy_n(p.host->ids, Top, selected);
+    if (b.host_weights) std::copy_n(p.host->weights, Top, b.host_weights);
     if (ready) ready();
     return p.misses(ranges, groups, stream, cpu, part);
 }

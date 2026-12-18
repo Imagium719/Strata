@@ -244,7 +244,7 @@ void chat_loop(Model& model, bool serve) {
         if (stats.file_blobs || prompt_stats.file_blobs)
             std::cerr << " prompt_file_blobs=" << prompt_stats.file_blobs << " prompt_file_bytes=" << prompt_stats.file_bytes
                       << " decode_file_blobs=" << stats.file_blobs << " decode_file_bytes=" << stats.file_bytes;
-        if (stats.skipped) std::cerr << " tail_skipped=" << stats.skipped;
+        if (stats.skipped) std::cerr << " skipped_misses=" << stats.skipped;
         if (prompt_stats.cpu) std::cerr << " prompt_cpu=" << prompt_stats.cpu;
         if (stats.cpu) std::cerr << " decode_cpu=" << stats.cpu << " decode_cpu_result_bytes="
                                  << stats.cpu*Hidden*sizeof(float);

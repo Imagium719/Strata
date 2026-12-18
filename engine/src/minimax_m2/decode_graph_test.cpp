@@ -141,7 +141,10 @@ void test_experts(cudaStream_t stream, int pct, int gate = 16, int down = 16, in
     int captures = 0, fixed_captures = 0, finishes = 0;
     {
         DecodeGraph graph;
-        graph.init({ids, indices, tokens, x, weights, parts, out, staging, quant, scratch, slot});
+        std::array<float, Top> gates{};
+        const bool mass = !cpu && gate == 16 && down == 16;
+        graph.init({ids, indices, tokens, x, weights, parts, out, staging, quant, scratch, slot,
+                    mass ? gates.data() : nullptr});
         BatchMoe ordinary;
         ordinary.init(1, staging, slot);
         std::array<float, Hidden> input, a, b;
@@ -175,6 +178,12 @@ void test_experts(cudaStream_t stream, int pct, int gate = 16, int down = 16, in
                 w[k] = (1.f + (k+iteration)%Top) / 36.f;
             }
             std::shuffle(chosen.begin(), chosen.end(), rng);
+            const bool duplicate = mass && iteration == 8;
+            if (duplicate) {
+                // Expert 0 is cold. Its first appearance has zero weight.
+                chosen = {0,0,1,2,3,4,5,6};
+                w[0] = 0;
+            }
             for (auto& value : input) value = std::uniform_real_distribution<float>(-1, 1)(rng);
             check(cudaMemcpy(x, input.data(), sizeof(input), cudaMemcpyHostToDevice));
             check(cudaMemcpy(weights, w.data(), sizeof(w), cudaMemcpyHostToDevice));
@@ -202,7 +211,8 @@ void test_experts(cudaStream_t stream, int pct, int gate = 16, int down = 16, in
                 graph.run_resident(3, iteration % 2, ranges, stream, project, [&] { ++finishes; });
             } else {
                 got = graph.run(3, false, ranges, actual.data(), stream, cpu.get(), project, {}, select);
-                assert(got.skipped == ref.skipped);
+                if (mass) assert(gates == w);
+                assert(got.skipped == ref.skipped + duplicate);
             }
             check(cudaStreamSynchronize(stream));
             check(cudaMemcpy(b.data(), out, sizeof(b), cudaMemcpyDeviceToHost));

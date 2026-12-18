@@ -40,6 +40,9 @@ def add_options(p):
                    help="A requires VRAM, B allows RAM, C or auto can spill cold experts to disk")
     p.add_argument("--ram-budget-mib", type=int, help="RAM for host experts, model staging and streamed KV")
     p.add_argument("--host-expert-mib", type=int, help="pinned expert budget, read colder weights from the model files")
+    p.add_argument("--skip-tau", type=float, help="drop decode experts below this routing fraction (changes answers)")
+    p.add_argument("--turbo-ssd", action="store_true", help="tier C only, skip low-weight cold reads (changes answers)")
+    p.add_argument("--turbo-ssd-threshold", type=float, help="fraction of router weight to cover, default 0.90")
     p.add_argument("--file-prefetch", type=int, metavar="K", help="use next-layer router lookahead for K experts")
     p.add_argument("--vram-elastic", action="store_true", help="release or restore expert VRAM between requests with /v1/vram")
     p.add_argument("--vram-segment-mib", type=int, help="elastic VRAM segment size (default 512 MiB)")
@@ -218,6 +221,17 @@ def config(a, *, bundle=None, preview=False):
         if not 0 <= a.host_expert_mib <= 1048576:
             raise ValueError("--host-expert-mib expects 0..1048576 MiB")
         args.extend(["--host-expert-mib", str(a.host_expert_mib)])
+    if a.skip_tau is not None:
+        if not 0 <= a.skip_tau <= 1:
+            raise ValueError("--skip-tau expects a routing fraction in 0..1")
+        if a.skip_tau:
+            args.extend(["--skip-tau", str(a.skip_tau)])
+    if a.turbo_ssd:
+        args.append("--turbo-ssd")
+    if a.turbo_ssd_threshold is not None:
+        if not a.turbo_ssd or not 0 < a.turbo_ssd_threshold <= 1:
+            raise ValueError("--turbo-ssd-threshold needs --turbo-ssd and a positive fraction up to 1")
+        args.extend(["--turbo-ssd-threshold", str(a.turbo_ssd_threshold)])
     if a.file_prefetch is not None:
         auto = a.tier in ("auto", "C") or (not a.tier and a.ram_budget_mib is not None)
         if (a.host_expert_mib is None and not auto) or not 0 <= a.file_prefetch <= 256:

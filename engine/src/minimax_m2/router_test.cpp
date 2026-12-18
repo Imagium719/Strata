@@ -50,6 +50,18 @@ int main() {
             if (!t) assert(picks[1][i] == i);
         }
     }
+    // Selection order uses the correction bias. A later rank may have the
+    // largest actual weight. The Ling pruning kernel must preserve it.
+    std::array<int, Top> route{0,1,2,3,4,5,6,7};
+    std::array<float, Top> gates{.015625f,.125f,.5f,.125f,.125f,.0625f,.03125f,.015625f};
+    assert(cudaMemcpyAsync(ids, route.data(), sizeof(route), cudaMemcpyHostToDevice, stream) == cudaSuccess);
+    assert(cudaMemcpyAsync(weights, gates.data(), sizeof(gates), cudaMemcpyHostToDevice, stream) == cudaSuccess);
+    L::prune_experts(ids, weights, 1, Top, .05f, stream);
+    assert(cudaMemcpyAsync(route.data(), ids, sizeof(route), cudaMemcpyDeviceToHost, stream) == cudaSuccess);
+    assert(cudaMemcpyAsync(gates.data(), weights, sizeof(gates), cudaMemcpyDeviceToHost, stream) == cudaSuccess);
+    assert(cudaStreamSynchronize(stream) == cudaSuccess);
+    assert((route == std::array<int, Top>{2,1,2,3,4,5,2,2}));
+    assert(!gates[0] && !gates[6] && !gates[7] && std::abs(gates[2] - 8.f/15.f) < 1e-6f);
     assert(cudaStreamDestroy(stream) == cudaSuccess);
     assert(cudaFree(logits) == cudaSuccess);
     assert(cudaFree(bias) == cudaSuccess);

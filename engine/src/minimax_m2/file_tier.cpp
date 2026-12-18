@@ -1,5 +1,8 @@
 #include "file_tier.hpp"
 #include "strata/core/expert_source.hpp"
+#include "strata/core/turbo_ssd.hpp"
+#include <cmath>
+#include <span>
 
 #include <algorithm>
 #include <bit>
@@ -114,6 +117,41 @@ void FileTier::stage_input(const float* norm, int rows, cudaStream_t stream) {
     if (impl_->input)
         checked(cudaMemcpyAsync(impl_->input, norm, std::min(rows, Top) * Hidden * sizeof(float),
                                 cudaMemcpyDeviceToHost, stream));
+}
+
+bool FileTier::turbo(int layer, const int* ids, float* weights, float threshold, std::bitset<Experts>& dropped) const {
+    const auto& l = impl_->layers.at(layer - impl_->first);
+    if (!l.bytes) return false;
+    // prune_experts may repeat an ID with zero weight. Charge its slab once.
+    double mass[Experts]{}, total = 0, covered = 0;
+    int cold[Top], count = 0;
+    std::bitset<Experts> seen;
+    for (int k = 0; k < Top; ++k) {
+        const int id = ids[k];
+        const auto& entry = l.entries.at(id);
+        if (dropped[id]) continue;
+        if (!std::isfinite(weights[k]) || weights[k] < 0) throw std::runtime_error("invalid routing weight");
+        total += weights[k];
+        if (entry.row < 0) covered += weights[k];
+        else {
+            if (!seen[id]) cold[count++] = id;
+            seen.set(id);
+            mass[id] += weights[k];
+        }
+    }
+    if (!count || !(total > 0)) return false;
+    // Match the tier store's ID ordering before sorting by mass.
+    std::span<int> missing(cold, count);
+    std::sort(missing.begin(), missing.end());
+    size_t keep = strata::core::cover_missing(missing, mass, total, threshold, covered);
+    if (keep == missing.size() || !(covered > 0)) return false;
+    std::bitset<Experts> skip;
+    for (int id : missing.subspan(keep)) skip.set(id);
+    const double scale = total / covered;
+    for (int k = 0; k < Top; ++k)
+        if (!dropped[ids[k]]) weights[k] = skip[ids[k]] ? 0.f : float(weights[k] * scale);
+    dropped |= skip;
+    return true;
 }
 
 FileTier::Reads FileTier::load(int layer, const int* ids, int rows, const std::bitset<Experts>& dropped) {

@@ -250,6 +250,8 @@ struct Model {
         return tier == "auto" || tier == "C" || (tier.empty() && ram_cap != size_t(-1));
     }
     int file_prefetch = 0, tail_rank = 0;
+    float skip_tau = 0.f, turbo_threshold = .90f;
+    bool turbo_ssd = false;
     bool elastic = false;
     int segment_mib = 512, reserve_mib = 0;
     std::string vram(const std::string& line);
@@ -562,7 +564,7 @@ void Model::load(const std::string& path, bool plan) {
         }
         if (decode_graph)
             c.graph.init({c.ids, c.indices, c.tokens, c.norm, c.weights, c.parts, c.tmp, c.staging, c.quant,
-                          c.scratch, biggest});
+                          c.scratch, biggest, (skip_tau || turbo_ssd) ? c.gates.data() : nullptr});
         if (split_decode && !c.attention_scratch) {
             // The expert outputs are dead when attention starts. Both use the card stream.
             auto workspace = c.prefill_work;
@@ -758,6 +760,14 @@ void Model::load(const std::string& path, bool plan) {
                       << " staging_bytes=" << c.file->staging_bytes() << " prefetch=" << file_prefetch << "\n";
         }
         require(host == used && host <= host_cap, "invalid RAM/file split");
+    }
+    if (skip_tau)
+        std::cerr << "Skipping experts below routing share " << skip_tau << " in decode. Answers may change.\n";
+    if (turbo_ssd) {
+        if (!file_enabled) {
+            turbo_ssd = false;
+            std::cerr << "Ignoring --turbo-ssd outside tier C.\n";
+        } else std::cerr << "Tier C decode keeps routing mass " << turbo_threshold << ". Answers may change.\n";
     }
     if (tail_rank) {
         int resident = 0, ceiling = 90;
@@ -993,6 +1003,9 @@ void Model::load(const std::string& path, bool plan) {
         settings << MM2_BUILD_ARCH << ' ' << fast_attention << fast_projections << fast_experts << split_decode
                  << ' ' << cpu_workers << ' ' << cpu_limit << ' ' << cpu_percent << ' ' << cpu_prefill
                  << ' ' << auto_cpu << ' ' << pcie_fraction;
+        if (skip_tau || tail_rank || turbo_ssd)
+            settings << " skip " << std::hexfloat << skip_tau << ' ' << tail_rank << ' '
+                     << (turbo_ssd ? turbo_threshold : 0.f);
         sessions = std::make_unique<Sessions>(session_config, stride, mode, planes, available, files, settings.str());
     }
     std::cerr << "Loaded " << double(copied) / GiB << " GiB in "
@@ -1109,6 +1122,8 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, Outpu
             dense_gate(c.norm, l.f32("ffn_gate_inp.weight"), c.logits, rows, s);
             strata::ling32::gpu::alflb_route(c.logits, nullptr, l.f32("exp_probs_b.bias"), Experts, 1, 1, Top, 1.f, true,
                                              c.ids, c.weights, rows, s);
+            if (skip_tau && !prompt && !req)
+                strata::ling32::gpu::prune_experts(c.ids, c.weights, rows, Top, skip_tau, s);
         };
         // A fully resident layer never swaps slots. Its decode graph can
         // consume the router output on device without the host scheduling misses.
@@ -1122,8 +1137,15 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, Outpu
         BatchMoe::Stats stats;
         BatchMoe::Partition partition;
         const bool skip_tail = tail_rank && !prompt && !req && !group;
+        const bool turbo = turbo_ssd && c.file && rows == 1 && !prompt && !req;
+        const bool partitioned = helpers || skip_tail || turbo;
         auto fetch_experts = [&] {
             if (skip_tail) partition.dropped = BatchMoe::tail_misses(l.ranges, selected, rows, tail_rank);
+            if (turbo && c.file->turbo(i, selected, c.gates.data(), turbo_threshold, partition.dropped)) {
+                GPU(cudaMemcpyAsync(c.weights, c.gates.data(), Top*sizeof(float), cudaMemcpyHostToDevice, s));
+                // The helper can read the rescaled gates on a different stream.
+                if (helpers) GPU(cudaStreamSynchronize(s));
+            }
             if (helpers) helpers->begin(partition, i, d, l.ranges, c.norm, c.weights, selected, rows, prompt);
             if (c.file) {
                 auto file = c.file->load(i, selected, rows, partition.dropped);
@@ -1132,17 +1154,17 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, Outpu
             }
         };
         if (graph) {
-            if (c.file || helpers || skip_tail)
+            if (c.file || partitioned)
                 stats = c.graph.run(i, tiled, l.ranges, selected, s, cpu, project, fetch_experts, &partition);
             else stats = c.graph.run(i, tiled, l.ranges, selected, s, cpu, project);
         } else {
             project();
             if (cpu) cpu->stage_input(c.norm, s, rows);
             GPU(cudaMemcpyAsync(selected, c.ids, rows * Top * sizeof(int), cudaMemcpyDeviceToHost, s));
-            if (routes || (req && req->wants_routes()))
+            if (turbo || routes || (req && req->wants_routes()))
                 GPU(cudaMemcpyAsync(c.gates.data(), c.weights, rows * Top * sizeof(float), cudaMemcpyDeviceToHost, s));
             GPU(cudaStreamSynchronize(s));
-            if (c.file || helpers || skip_tail) fetch_experts();
+            if (c.file || partitioned) fetch_experts();
         }
         if (!group) plane.commit(mode, stride, base + pos, rows);
         if (count_experts < Experts)
@@ -1170,9 +1192,9 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, Outpu
             }
         }
         const auto& layout = l.groups[0].layout;
-        if (graph || rows > 1 || l.groups.size() > 1 || cpu || helpers || skip_tail) {
+        if (graph || rows > 1 || l.groups.size() > 1 || cpu || partitioned || skip_tau) {
             if (!graph) stats = c.moe.run_groups(l.ranges, c.norm, selected, c.weights, c.tmp, rows, s, cpu,
-                                                 (helpers || skip_tail) ? &partition : nullptr);
+                                                 partitioned ? &partition : nullptr);
             c.stats.skipped += stats.skipped;
             c.stats.peer += stats.peer;
             c.stats.cpu += stats.cpu;
@@ -1549,6 +1571,18 @@ int main(int argc, char** argv) try {
                 require(end == share.size() && model.pcie_fraction >= 0 && model.pcie_fraction <= 1,
                         "--pcie-frac expects auto or a number in 0..1");
             }
+        } else if (arg == "--skip-tau" || arg == "--turbo-ssd-threshold") {
+            const std::string text = value();
+            size_t end;
+            const float v = std::stof(text, &end);
+            require(end == text.size() && v >= 0 && v <= 1, "expert threshold must be in 0..1");
+            if (arg == "--skip-tau") model.skip_tau = v;
+            else {
+                require(v > 0, "--turbo-ssd-threshold must be positive");
+                model.turbo_threshold = v;
+            }
+        } else if (arg == "--turbo-ssd") {
+            model.turbo_ssd = true;
         } else if (arg == "--cpu-prefill") {
             model.cpu_prefill = number(value(), 1, Top);
         } else if (arg == "--prefill-pipe") {
@@ -1719,6 +1753,7 @@ int main(int argc, char** argv) try {
     require(!model.cpu_workers, "CPU experts require STRATA_NATIVE_EXPERTS=ON");
 #endif
     require(!model.elastic || serve || plan, "--vram-elastic requires serve or plan");
+    require((!model.skip_tau && !model.turbo_ssd) || chat || plan, "expert skipping needs chat, serve or plan");
     require(!model.profile.enabled() || chat || plan, "expert profiles need chat, serve or plan");
     require(!model.rp_cache || !model.cache_order.empty(), "--rp-cache requires --cache-order");
     if (model.rp_cache) std::cerr << "RP expert placement, checks every 8 tokens, margin 6, prior 2\n";

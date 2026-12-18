@@ -16,6 +16,9 @@ class DecodeGraph {
         float *parts, *output;
         unsigned char *staging, *quant, *scratch;
         size_t slot_bytes;
+        // Needed only for opt-in mass-based expert skipping. The graph
+        // copies into its pinned buffer before publishing the router IDs.
+        float* host_weights = nullptr;
     };
 
     DecodeGraph();

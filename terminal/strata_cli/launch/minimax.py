@@ -55,8 +55,8 @@ def check(runner):
             raise ValueError("MiniMax M2.7 can draft from the prompt with --set suffix-draft=4")
         if s.drafting == "off" and "--suffix-draft" in s.extra:
             raise ValueError("Remove --drafting off to use suffix drafting")
-        if (s.split_engine == "on" or s.expert_skip
-                or s.resident_experts or s.turbo_ssd or s.pack_path or s.expert_vram or s.dfly_model
+        if (s.split_engine == "on"
+                or s.resident_experts or s.pack_path or s.expert_vram or s.dfly_model
                 or s.loop or s.ple or s.draft_tokens):
             raise ValueError("Use MiniMax options with --set. See strata minimax-m2 --help")
         if s.effort:
@@ -96,6 +96,13 @@ def config(s, pack, *, preview=False):
     if s.engine_path:
         argv.append(f"--exe={Path(s.engine_path).expanduser()}")
     options = {"--decode-graph": "on", **helpers, **s.extra}
+    if s.expert_skip:
+        if "--skip-tau" in options:
+            raise ValueError("Use --expert-skip or --set skip-tau, not both")
+        if s.expert_skip == "medium":
+            options["--skip-tau"] = "0.05"
+    if s.turbo_ssd:
+        options["--turbo-ssd"] = "on"
     for flag, value in (("--tier", s.tier), ("--vram-mib", s.vram_budget), ("--ram-budget-mib", s.ram_budget)):
         if value is None:
             continue
@@ -125,7 +132,7 @@ def config(s, pack, *, preview=False):
             continue
         if flag in reserved or not flag.startswith("--") or "=" in flag:
             raise ValueError(f"Cannot set {flag} as a MiniMax engine option")
-        if flag in ("--decode-graph", "--fixed-expert-cache", "--remote-expert-opt", "--vram-elastic"):
+        if flag in ("--decode-graph", "--fixed-expert-cache", "--remote-expert-opt", "--vram-elastic", "--turbo-ssd"):
             if value.lower() in ("off", "0", "false", "no"):
                 continue
             if value.lower() not in ("on", "1", "true", "yes", ""):

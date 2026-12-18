@@ -80,6 +80,21 @@ class MiniMaxLaunch(unittest.TestCase):
         self.assertEqual(env["STRATA_ROUTE_TAIL_SKIP"], "7")
         self.cli(*base, "--set", "STRATA_ROUTE_TAIL_SKIP=11", ok=False)
 
+    def test_router_weight_options_are_opt_in(self):
+        base = ["--plan", "--model-path", str(self.root)]
+        for option in [[], ["--expert-skip", "off"]]:
+            args = self.cli(*base, *option)["plan"]["minimax_m2"]["args"]
+            self.assertNotIn("--skip-tau", args)
+            self.assertNotIn("--turbo-ssd", args)
+        args = self.cli(*base, "--tier", "C", "--turbo-ssd", "--expert-skip", "medium",
+                        "--set", "turbo-ssd-threshold=0.94")["plan"]["minimax_m2"]["args"]
+        self.assertIn("--turbo-ssd", args)
+        self.assertEqual(args[args.index("--turbo-ssd-threshold") + 1], "0.94")
+        self.assertEqual(args[args.index("--skip-tau") + 1], "0.05")
+        for bad in [["--expert-skip", "off", "--set", "skip-tau=0.25"], ["--set", "skip-tau=nan"],
+                    ["--turbo-ssd", "--set", "turbo-ssd-threshold=1.1"]]:
+            self.cli(*base, *bad, ok=False)
+
     def test_memory_budget(self):
         for tier in ("auto", "A", "B", "C"):
             plan = self.cli("--model-path", str(self.root), "--gpu", "1,0", "--plan", "--tier", tier,

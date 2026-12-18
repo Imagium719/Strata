@@ -27,6 +27,9 @@ class FileTier {
     uint8_t* staging(int layer, int id) const;
     void predict(int k, const std::vector<float*>& routers);
     void stage_input(const float* norm, int rows, cudaStream_t stream);
+    // Single-token decode only. Remove low-mass file reads and rescale the
+    // remaining router weights before calling load and combining outputs.
+    bool turbo(int layer, const int* ids, float* weights, float threshold, std::bitset<Experts>& dropped) const;
     Reads load(int layer, const int* ids, int rows, const std::bitset<Experts>& dropped = {});
     size_t warmed() const;
 
