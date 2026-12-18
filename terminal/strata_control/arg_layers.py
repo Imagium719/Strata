@@ -29,9 +29,9 @@ EXPLICIT_KEY = "launch_set"
 DERIVED_KEY = "args_derived"       # "args" as the launch wrote them: a difference found next time is a hand edit
 
 
-def _max_context(args: list[str]) -> str | None:
+def _max_context(args: list[str], flag: str = "--max-context") -> str | None:
     for i, a in enumerate(args):
-        if a == "--max-context" and i + 1 < len(args):
+        if a == flag and i + 1 < len(args):
             return str(args[i + 1])
     return None
 
@@ -39,14 +39,21 @@ def _max_context(args: list[str]) -> str | None:
 def calibration_record(settings: Mapping[str, Any], cfg: Mapping[str, Any]) -> dict:
     """What ``calibrate --apply-result`` writes into the run config next to the changed ``"args"``."""
     args = [str(a) for a in cfg.get("args") or []]
-    return {"settings": {str(k): str(v) for k, v in settings.items()}, "model_name": cfg.get("model_name"),
-            "max_context": _max_context(args), "images": "--vision" in args}
+    rec = {"settings": {str(k): str(v) for k, v in settings.items()}, "model_name": cfg.get("model_name"),
+           "max_context": _max_context(args), "images": "--vision" in args}
+    if cfg.get("arch") == "minimax-m2":
+        from strata_control import tune_machine
+        rec.update(max_context=_max_context(args, "--context"), gpu=cfg.get("gpu"),
+                   cpu_scope=tune_machine.minimax_cpu_scope(cfg))
+    return rec
 
 
 def _calibration_fits(rec: Any, cfg: Mapping[str, Any]) -> bool:
     """A calibration is valid for the model, context and image setting it was measured with (setup's hardware_key says the same)."""
     if not isinstance(rec, dict) or not isinstance(rec.get("settings"), dict):
         return False
+    if cfg.get("arch") == "minimax-m2":
+        return rec == calibration_record(rec["settings"], cfg)
     args = [str(a) for a in cfg.get("args") or []]
     return (rec.get("model_name") == cfg.get("model_name") and rec.get("max_context") == _max_context(args)
             and bool(rec.get("images")) == ("--vision" in args))

@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from strata_control import autotune, presets, tune_apply, tune_engine, tune_knobs, tune_session, tuning
+from strata_control import arg_layers, autotune, presets, tune_apply, tune_engine, tune_knobs, tune_session, tuning
 
 
 def profile(*args):
@@ -89,6 +89,18 @@ class MiniMaxTuning(unittest.TestCase):
             self.assertEqual(verdict["state"], "hard")
             self.assertTrue(any("CPU cores" in text for text in verdict["reasons"]))
 
+    def test_calibration_record_scope(self):
+        cfg = profile("--cpu-experts", "auto")
+        with patch.object(presets.tune_machine.os, "sched_getaffinity", return_value={1, 2}, create=True) as mask:
+            rec = arg_layers.calibration_record({"--pcie-frac": "0.20"}, cfg)
+            self.assertEqual(rec["max_context"], "8192")
+            self.assertTrue(arg_layers._calibration_fits(rec, cfg))
+            self.assertFalse(arg_layers._calibration_fits(rec, {**cfg, "gpu": [2, 4]}))
+            longer = {**cfg, "args": ["16384" if a == "8192" else a for a in cfg["args"]]}
+            self.assertFalse(arg_layers._calibration_fits(rec, longer))
+            mask.return_value = {3, 4}
+            self.assertFalse(arg_layers._calibration_fits(rec, cfg))
+
     def test_slot_and_identity(self):
         cfg = profile("--parallel", "2")
         c = presets.choices_from_config(cfg)
@@ -109,7 +121,10 @@ class MiniMaxTuning(unittest.TestCase):
             self.assertEqual(ident["engine"]["backend"], "cuda")
 
     def test_dimension_subset_and_aliases(self):
-        with patch.object(tuning, "engine_flag_inventory", return_value=["--kv", "--pcie-frac", "--pool-workers"]):
+        with patch.object(presets.tune_machine, "cpu", return_value={"physical": 8}):
+            self.assertEqual(presets.tune_machine.minimax_worker_choices(), ("auto", 7, 5, 4, 2))
+        flags = ["--kv", "--pcie-frac", "--pool-workers", "--host-core", "--pool-affinity"]
+        with patch.object(tuning, "engine_flag_inventory", return_value=flags):
             for tier in ("A", "B"):
                 p = tuning.plan_tuning(Path("strata-minimax-m2"), "cuda", "m2", "generation",
                                        {"minimax_tier": tier})
@@ -124,8 +139,9 @@ class MiniMaxTuning(unittest.TestCase):
         self.assertTrue({"--kv8", "--cpu-experts", "--cpu-expert-pct"}.isdisjoint(changed["args"]))
         self.assertEqual(changed["args"][:2], ["--model", "test.m2rp"])
         self.assertIn("--kv8", cfg["args"])
-        changed = tune_apply.apply_args_to_config(profile(), ["--pcie-frac", "0.5"])
-        self.assertEqual(changed["args"][changed["args"].index("--pool-workers")+1], "auto")
+        for flags in (["--pcie-frac", "0.5"], ["--pool-affinity", "auto"], ["--host-core", "2"]):
+            changed = tune_apply.apply_args_to_config(profile(), flags)
+            self.assertEqual(changed["args"][changed["args"].index("--pool-workers") + 1], "auto")
 
     def test_real_protocol_with_stub_and_fresh_profile(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -129,9 +129,9 @@ def gpu_used_mib(indexes: list[int] | None = None) -> int | None:
 
 # --------------------------------------------------------------------------- processor
 
-def cpu() -> dict[str, Any]:
+def cpu(*, allowed: set[int] | None = None) -> dict[str, Any]:
     """``model``, ``logical`` and ``physical`` thread counts, and ``hybrid`` (performance plus efficiency cores)."""
-    logical = os.cpu_count() or 1
+    logical = len(allowed) if allowed else (os.cpu_count() or 1)
     model = sysinfo.processor() or sysinfo.machine()
     physical: int | None = None
     hybrid = False
@@ -143,6 +143,10 @@ def cpu() -> dict[str, Any]:
                 model = m.group(1).strip()
             cores = set()
             for block in text.split("\n\n"):
+                if allowed is not None:
+                    index = re.search(r"processor\s*:\s*(\d+)", block)
+                    if not index or int(index.group(1)) not in allowed:
+                        continue
                 pid = re.search(r"physical id\s*:\s*(\d+)", block)
                 cid = re.search(r"core id\s*:\s*(\d+)", block)
                 if pid and cid:
@@ -259,6 +263,20 @@ def other_engines(own_pids: set[int] | None = None) -> list[str]:
 
 def _round_down(value: int | None, step: int) -> int | None:
     return None if value is None else value - value % step
+
+
+def minimax_worker_choices() -> tuple[str | int, ...]:
+    """Bounded plans run before the live engine can report its pool size."""
+    try:
+        allowed = os.sched_getaffinity(0)
+    except (AttributeError, OSError):
+        allowed = None
+    physical = cpu(allowed=allowed).get("physical")
+    if not physical or physical <= 2:
+        return ("auto",)
+    from tools.calibrate import worker_candidates
+    candidates = worker_candidates(min(physical - 1, 256))
+    return ("auto", *candidates)
 
 
 def minimax_cpu_scope(cfg: dict[str, Any]) -> str:

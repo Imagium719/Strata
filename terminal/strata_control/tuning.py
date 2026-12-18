@@ -786,9 +786,11 @@ def plan_tuning(engine: Path, backend: str, model: str, objective: str,
         # fully resident in VRAM has no CPU or PCIe work to split.
         from dataclasses import replace
         if workload.get("minimax_tier") == "A":
-            held.update(("pcie_frac", "pool_workers"))
-        offered = [replace(d, values=("auto", 2, 4, 8, 12, 16), help="CPU expert worker threads")
-                   if d.id == "pool_workers" else d for d in offered]
+            held.update(("pcie_frac", "pool_workers", "host_core", "pool_affinity"))
+        else:
+            from strata_control import tune_machine
+            offered = [replace(d, values=tune_machine.minimax_worker_choices(), help="CPU expert worker threads")
+                       if d.id == "pool_workers" else d for d in offered]
     dimensions = [{"id": d.id, "values": list(d.values), "flags": list(d.flags), "help": d.help,
                    "benchmark_only": d.benchmark_only} for d in offered if d.id not in held]
     fixed = {d.id: ("held at the engine's own default" if d.benchmark_only else None)

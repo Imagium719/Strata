@@ -8960,10 +8960,15 @@ def hardware_key(cfg: dict) -> str:
         # Distinguish different quantizations, KV layouts and placement budgets.
         # Exclude the knobs the calibration itself changes.
         flags = ("--model", "--context", "--prefill-batch", "--tier", "--kv", "--kv-resident",
-                 "--vram-reserve-mib", "--host-expert-mib", "--cpu-prefill", "--parallel", "--cache-order")
-        hardware = {k: v for k, v in zip(a, a[1:]) if k in flags}
+                 "--vram-reserve-mib", "--host-expert-mib", "--cpu-prefill", "--parallel", "--cache-order",
+                 "--vram-mib", "--ram-budget-mib", "--pool-cores", "--pool-affinity", "--host-core",
+                 "--pool-tasks", "--aux-cpus", "--cpu-expert-kib", "--peer-device", "--peer-slots")
+        from strata_control import tune_machine
+        hardware = {k: v for k, v in zip(a, a[1:]) if k in flags or k.startswith("--expert-cache-device")}
         hardware["gpu"] = sel
-        hardware["options"] = sorted(x for x in a if x in ("--kv8", "--adaptive", "--decode-graph"))
+        hardware["cpu_scope"] = tune_machine.minimax_cpu_scope(cfg)
+        hardware["options"] = sorted(x for x in a if x in ("--kv8", "--adaptive", "--decode-graph",
+                                                          "--no-host-worker", "--balance-layers"))
         import hashlib
         ctx = "minimax-m2-" + hashlib.sha256(json.dumps(hardware, sort_keys=True).encode()).hexdigest()[:24]
     return "|".join([g.get("name", "?"), f"{g.get('vram_gb', 0):.0f}GB", cpu_info()[0], f"{ram_gb():.0f}GB",

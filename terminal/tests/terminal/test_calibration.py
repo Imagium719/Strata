@@ -72,6 +72,22 @@ class CalibrationFlowTests(unittest.TestCase):
                                                                   "candidate": [12.0, 12.2, 12.1]},
                            "tok_s": 12.1, "seconds": 30}}
 
+    def test_minimax_calibration_follows_cpu_allocation_and_memory_budget(self):
+        cfg = {"arch": "minimax-m2", "gpu": [1, 0], "args": ["--model", "sample.m2rp"]}
+        with mock.patch.object(setup, "gpu_info", return_value={}), \
+                mock.patch.object(setup, "cpu_info", return_value=("cpu",)), \
+                mock.patch.object(setup, "ram_gb", return_value=32), \
+                mock.patch.object(os, "sched_getaffinity", return_value={0, 1, 2, 3}, create=True) as mask:
+            key = setup.hardware_key(cfg)
+            for flags in (["--pool-cores", "1-3"], ["--expert-cache-device0", "4000"],
+                          ["--ram-budget-mib", "16384"], ["--no-host-worker"]):
+                self.assertNotEqual(key, setup.hardware_key({**cfg, "args": cfg["args"] + flags}))
+            # The settings being calibrated must not invalidate rollback.
+            tuned = ["--pool-workers", "3", "--pcie-frac", "0.2", "--adapt-swaps", "80"]
+            self.assertEqual(key, setup.hardware_key({**cfg, "args": cfg["args"] + tuned}))
+            mask.return_value = {4, 5, 6, 7}
+            self.assertNotEqual(key, setup.hardware_key(cfg))
+
     def test_minimax_plan_and_review_bind_actual_model_and_order(self):
         cfg = json.loads(self.config.read_text())
         for name in ("model.json", "tokenizer.json", "chat_template.jinja"):

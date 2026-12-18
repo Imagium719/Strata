@@ -151,8 +151,10 @@ def apply_args_to_config(config: dict[str, Any], argv: Sequence[str]) -> dict[st
             remove.add("--cpu-experts")
         if "--pcie-frac" in wanted:
             remove.add("--cpu-expert-pct")
-            if "--pool-workers" not in wanted and not {"--pool-workers", "--cpu-experts"}.intersection(existing):
-                wanted["--pool-workers"] = ["--pool-workers", "auto"]
+        if ({"--pcie-frac", "--pool-affinity", "--host-core"}.intersection(wanted) and
+                not {"--pool-workers", "--cpu-experts"}.intersection(existing) and
+                not {"--pool-workers", "--cpu-experts"}.intersection(wanted)):
+            wanted["--pool-workers"] = ["--pool-workers", "auto"]
     # Strip every occurrence of each recommended flag, then append the recommendation once.
     stripped: list[str] = []
     i = 0
