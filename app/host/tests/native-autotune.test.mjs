@@ -169,3 +169,31 @@ test('Expert mode can read the tuned values and the tuning can be switched off f
 test('a busy PC is a plain result, not an error', () => {
   assert.match(resultSentence({ outcome: 'inconclusive', code: 'busy_pc', message: 'x' }), /PC was busy/);
 });
+
+test('a MiniMax tune sees unsaved CPU, GPU and context choices from the load screen', async () => {
+  const log = [], configs = [];
+  const respond = handler(log, { result: improved });
+  const f = nativeFixture({ tuneHandler: (child, args) => {
+    const op = args.slice(args.findIndex(a => String(a).endsWith('strata.py')) + 1);
+    configs.push(JSON.parse(readFileSync(op[2], 'utf8')));
+    respond(child, args);
+  }});
+  try {
+    const original = {arch: 'minimax-m2', model: 'iq2_xs', gpu: [0], args: ['--model', 'test.m2rp',
+      '--kv8', '--pool-workers', '15', '--context', '4096'], env: {}};
+    writeFileSync(join(f.repo, 'strata-iq2_xs.json'), JSON.stringify(original));
+    await f.control.refresh(true);
+    const choice = {model: 'iq2_xs', minimax: {cards: '3,1', context: 8192, cpu: true, kv: 'k8v4'}};
+    await f.control.tuneStatus(choice);
+    const job = f.control.operation('autotune', {...choice, mode:'quick', use:'chat'});
+    assert.equal((await finishJob(f.control, job.id)).state, 'done');
+    assert.equal(configs.length, 2);
+    for (const cfg of configs) {
+      assert.deepEqual(cfg.gpu, [3, 1]);
+      assert.equal(arg(cfg.args, '--context'), '8192');
+      assert.equal(arg(cfg.args, '--kv'), 'k8v4');
+      assert.equal(arg(cfg.args, '--cpu-experts'), 'auto');
+      assert.ok(!cfg.args.includes('--pool-workers'));
+    }
+  } finally { await f.cleanup(); }
+});

@@ -75,6 +75,8 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     const selectedFamily = families.find(f => f.family === family || f.sizes.some(size => size.sourceFamily === family)) ?? families[0], selectedSize = selectedFamily?.sizes.find(s => s.id === size) ?? selectedFamily?.sizes[0];
     const isMiniMax = selectedFamily?.family === 'minimax-m2';
     const [minimax, setMiniMax] = useState(() => initialMiniMax(native?.hardware?.gpus));
+    const tuneMiniMax = isMiniMax ? minimax : undefined;
+    const tuneProfile = isMiniMax ? 'performance' : resourceProfile;
     const isHy4Selected = isNativeStrataFamily(selectedFamily?.family);        // Hy4-Flash, Inkling-2-Mini or Ling-3.2-Air: a native program, none of the Flash-Next options
     const isLingSelected = selectedFamily?.family === LING_FAMILY, ling = isLingSelected ? selectedSize?.ling32 ?? null : null;
     const isQ4Selected = selectedFamily?.family === QWEN4_FAMILY, q4 = isQ4Selected ? selectedSize?.qwen4 ?? null : null, q4Own = isQ4Selected && !selectedSize?.custom, q4LoopReady = q4Own && qwen4LoopReady(selectedSize?.model, q4?.backend), q4Kv = isQ4Selected ? qwen4KvPick(selectedSize?.model, q4?.backend, kv, q4?.kv_choices, q4?.kv) : kv;        // Qwen4-35B-A3B: Loop (2 steps) is for Strata's own quantization only
@@ -126,9 +128,9 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     useEffect(() => {
         if (!selectedSize || !installed?.ready || isHy4Selected) { setTunedNow(null); return; }
         let alive = true;
-        tuneEffective(selectedSize.id, resourceProfile, selectedSize.images ? vision : 'no').then(t => { if (alive) setTunedNow(t.applied && t.preset ? { name: t.preset.name, fields: tunedFields(t.changed) } : null); }).catch(() => { if (alive) setTunedNow(null); });
+        tuneEffective(selectedSize.id, tuneProfile, selectedSize.images ? vision : 'no', tuneMiniMax).then(t => { if (alive) setTunedNow(t.applied && t.preset ? { name: t.preset.name, fields: tunedFields(t.changed) } : null); }).catch(() => { if (alive) setTunedNow(null); });
         return () => { alive = false; };
-    }, [selectedSize?.id, installed?.ready, resourceProfile, vision, native?.jobs.filter(j => j.state === 'done').length]);
+    }, [selectedSize?.id, installed?.ready, tuneProfile, vision, tuneMiniMax, native?.jobs.filter(j => j.state === 'done').length]);
     useEffect(() => { if (tunedNow?.fields.kv) setKv(tunedNow.fields.kv as typeof kv); if (tunedNow?.fields.lowRam) setLowRam(tunedNow.fields.lowRam as typeof lowRam); }, [tunedNow]);
     const active = native?.jobs.find(j => j.state === 'running');
     // Catalog groups share quantization names. A remembered job must still belong
@@ -342,7 +344,7 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
      {tr(job?.state === 'error' && job.kind !== 'update-model' ? <ErrorNotice message={job.error ?? job.summary} action={tr("Retry")} onRetry={() => void load()}/> : null)}
      {tr(plan?.plan?.disk_short ? <ErrorNotice message={plan.plan.disk_short}/> : null)}
      {tr(error ? <ErrorNotice message={error} onDismiss={() => setError('')}/> : null)}
-     {selectedSize && installed?.ready && !isHy4Selected ? <NativeTuneBadge model={selectedSize.id} resourceProfile={resourceProfile} vision={selectedSize.images ? vision : 'no'}/> : null}
+     {selectedSize && installed?.ready && !isHy4Selected ? <NativeTuneBadge model={selectedSize.id} resourceProfile={tuneProfile} minimax={tuneMiniMax} vision={selectedSize.images ? vision : 'no'}/> : null}
      <div className="native-model-actions">{tr(!loadedSelected && !listPending && !installed?.ready && selectedSize?.files_on_disk && !active ? <span className="native-download-size small muted">{(q4Figures.remainingGb ?? 0) > 0 ? tr("Model files on disk · {0} extra download", [sizeGb(q4Figures.remainingGb!)]) : tr("Model files on disk")}</span> : !loadedSelected && !listPending && !installed?.ready && selectedSize?.download_gb && !active ? <span className="native-download-size small muted">{tr("{0} download", [sizeGb(q4Figures.downloadGb ?? selectedSize.download_gb)])}</span> : null)}{tr(loadedSelected ? <>{tr(!expert ? <Btn disabled={pending || !!active} onClick={() => void perform(() => nativeAction(`instances/${loadedSelected.id}/unload`))}>{tr("Unload")}</Btn> : null)}{tr(onReady ? <Btn variant="primary" onClick={onReady}>{tr("Start chatting")}</Btn> : <span className="native-ready">{tr("Ready")}</span>)}</> : onReady && native?.instances.some(i => i.status === 'ready') ? <Btn variant="primary" onClick={onReady}>{tr("Start chatting")}</Btn> : <>{tr(installed?.ready && !selectedSize?.custom ? <Btn variant="ghost" disabled={pending || !!active || !selectedSize} onClick={() => setResetting(selectedSize!.id)}>{tr("Reset settings")}</Btn> : null)}{tr(!isHy4Selected ? <Btn icon="gauge" disabled={listPending || !installed?.ready || !native?.available || !!active || !selectedSize || selectedSize.needsNewerEngine} onClick={() => setTuneOpen(true)}>{tr("Tune model")}</Btn> : null)}<Btn variant="primary" icon="models" disabled={pending || listPending || !native?.available || !!active || !selectedSize || !!selectedSize.needsNewerEngine || lingNoEngine || q4NoEngine || (isMiniMax && !installed?.ready)} onClick={() => void load()}>{selectedSize?.files_on_disk && !installed?.ready && !pending && !listPending ? tr('Set up & load') : tr(pending || listPending ? 'Checking…' : installed?.ready ? (installed.settings_epoch?.refresh ? 'Prepare again & load' : 'Load model') : 'Download & load')}</Btn></>)}</div>
     </section>
     {tr(expert && IMAGE_GENERATION_VISIBLE ? <><details className="native-generation"><summary>{tr("Image generation ")}<span className="muted">{tr("Optional")}</span></summary><RunImageModel library={imageLibrary} disabled={pending || !!active} onChange={() => { }}/></details></> : null)}
@@ -372,7 +374,7 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
      <span className="native-manage-actions"><Btn size="sm" variant="secondary" disabled={!!active || !v || isCurrent} onClick={() => { if (v) { if (fam) setFamily(fam.family); setSize(v.id); } setManage(false); }}>{tr(isCurrent ? 'Selected' : 'Use version')}</Btn><Btn size="sm" variant="danger" disabled={!!active} onClick={() => setDeleting(m.model)}>{tr(m.custom ? "Remove from Strata" : "Delete")}</Btn></span>
     </div>; }))}</div> : <p className="small muted native-manage-empty">{tr("No downloaded models")}</p>)}
   </div></Dialog>
- {selectedSize && !isHy4Selected ? <NativeTune open={tuneOpen} onClose={() => setTuneOpen(false)} model={selectedSize.id} resourceProfile={resourceProfile} vision={selectedSize.images ? vision : 'no'} visionUnavailable={noReader}/> : null}
+ {selectedSize && !isHy4Selected ? <NativeTune open={tuneOpen} onClose={() => setTuneOpen(false)} model={selectedSize.id} resourceProfile={tuneProfile} minimax={tuneMiniMax} vision={selectedSize.images ? vision : 'no'} visionUnavailable={noReader}/> : null}
  </Screen>;
 }
 /** setup's "5/7: downloading …" as a sentence a person can read. */

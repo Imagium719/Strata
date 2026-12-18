@@ -1,3 +1,4 @@
+import type { MiniMaxChoices } from '../components/MiniMaxOptions';
 import { api } from './client';
 
 /** A saved tuning, as Strata Control reports it (the same store the Terminal uses). */
@@ -56,17 +57,17 @@ export interface TuneResult {
 
 const q = (o: Record<string, string | undefined>) => Object.entries(o).filter(([, v]) => v).map(([k, v]) => `${k}=${encodeURIComponent(v as string)}`).join('&');
 
-export const tuneStatus = (model: string, resourceProfile: string, vision: string) =>
-  api.get<TuneStatus>(`/api/native/tune/status?${q({ model, resourceProfile, vision })}`);
+export const tuneStatus = (model: string, resourceProfile: string, vision: string, minimax?: MiniMaxChoices) =>
+  api.get<TuneStatus>(`/api/native/tune/status?${q({ model, resourceProfile, vision, minimax: JSON.stringify(minimax) })}`);
 export const tunePresetAction = (id: string, action: 'apply' | 'rename' | 'delete' | 'undo', body: Record<string, unknown> = {}) =>
   api.post(`/api/native/tune/presets/${id}/${action}`, body);
-export const tuneOff = (model: string, resourceProfile: string, vision: string) =>
-  api.post('/api/native/tune/off', { model, resourceProfile, vision });
+export const tuneOff = (model: string, resourceProfile: string, vision: string, minimax?: MiniMaxChoices) =>
+  api.post('/api/native/tune/off', { model, resourceProfile, vision, minimax });
 /** What a start will really run: the saved tuning's values on top of the configuration (Expert mode shows these). */
-export const tuneEffective = (model: string, resourceProfile: string, vision: string) =>
-  api.get<{ applied: boolean; preset: { id: string; name: string } | null; args: string[]; env: Record<string, string>; changed: { flag: string; was: string | null; now: string | null }[]; why_not?: string | null }>(`/api/native/tune/effective?${q({ model, resourceProfile, vision })}`);
-export const tuneUndo = (model: string, resourceProfile: string, vision: string) =>
-  api.post('/api/native/tune/undo', { model, resourceProfile, vision });
+export const tuneEffective = (model: string, resourceProfile: string, vision: string, minimax?: MiniMaxChoices) =>
+  api.get<{ applied: boolean; preset: { id: string; name: string } | null; args: string[]; env: Record<string, string>; changed: { flag: string; was: string | null; now: string | null }[]; why_not?: string | null }>(`/api/native/tune/effective?${q({ model, resourceProfile, vision, minimax: JSON.stringify(minimax) })}`);
+export const tuneUndo = (model: string, resourceProfile: string, vision: string, minimax?: MiniMaxChoices) =>
+  api.post('/api/native/tune/undo', { model, resourceProfile, vision, minimax });
 
 /** The four answer classes, in the words the app uses (the Terminal prints the same sentences). */
 export const ANSWER_NOTICE: Record<string, string> = {

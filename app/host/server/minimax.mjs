@@ -32,10 +32,16 @@ export function miniMaxConfig(config, input) {
   let cfg = {...config, host: '127.0.0.1', open_browser: false, gpu_order: 'as_given'};
   if (opts) {
     const pairs = new Set(['--context', '--kv', '--kv-resident', '--parallel', '--host-expert-mib', '--file-prefetch',
-      '--prefill-pipe', '--cpu-experts', '--pcie-frac', '--suffix-draft', '--lookup-max-t']);
+      '--prefill-pipe', '--cpu-experts', '--pool-workers', '--pcie-frac', '--cpu-expert-pct',
+      '--suffix-draft', '--lookup-max-t']);
+    if (!opts.cpu) {
+      for (const key of ['--pool-affinity', '--pool-cores', '--pool-tasks', '--host-core', '--aux-cpus',
+        '--cpu-expert-kib', '--cpu-prefill']) pairs.add(key);
+    }
     const args = [];
     for (let i = 0; i < old.length; i++) {
       if (pairs.has(old[i])) { i++; continue; }
+      if (!opts.cpu && old[i] === '--no-host-worker') continue;
       if (old[i] !== '--kv8') args.push(old[i]);
     }
     const gpu = opts.cards.split(',').map(Number);

@@ -1,3 +1,4 @@
+import type { MiniMaxChoices } from './MiniMaxOptions';
 import { tr } from '../lib/i18n';
 import { useCallback, useEffect, useState } from 'react';
 import { Btn, Dialog, Select } from './ui';
@@ -14,13 +15,14 @@ type Phase = 'idle' | 'running' | 'result';
  * with the same saved tunings); this dialog only starts it, shows its progress and result in plain words, and lists, switches,
  * renames, deletes and undoes the saved tunings. It reuses the Auto-tune dialog's look.
  */
-export function NativeTune({ open, onClose, model, resourceProfile, vision, visionUnavailable = false }: {
+export function NativeTune({ open, onClose, model, resourceProfile, vision, minimax, visionUnavailable = false }: {
     open: boolean;
     onClose: () => void;
     model: string;
     resourceProfile: 'work' | 'performance';
     vision: string;
     /** The engine has no picture reader: the run goes without pictures and the model's own setting is left as it is. */
+    minimax?: MiniMaxChoices;
     visionUnavailable?: boolean;
 }) {
     const native = useNative();
@@ -33,16 +35,16 @@ export function NativeTune({ open, onClose, model, resourceProfile, vision, visi
     const other = native?.jobs.find(j => j.state === 'running' && j.kind !== 'autotune' && j.kind !== 'recheck');
 
     const reload = useCallback(async () => {
-        try { setStatus(await tuneStatus(model, resourceProfile, vision)); setError(''); }
+        try { setStatus(await tuneStatus(model, resourceProfile, vision, minimax)); setError(''); }
         catch (e) { setStatus(null); setError(e instanceof Error ? e.message : String(e)); }
-    }, [model, resourceProfile, vision]);
+    }, [model, resourceProfile, vision, minimax]);
     useEffect(() => { if (open && phase !== 'running') void reload(); }, [open, phase, reload, job?.state]);
     useEffect(() => { if (open && running && !jobId) setJobId(running.id); }, [open, running?.id]);
 
     async function start(kind: 'autotune' | 'recheck') {
         setBusy(true); setError('');
         try {
-            const started = await nativeAction<NativeJob>('operations', { kind, args: { model, resourceProfile, vision, ...(visionUnavailable ? { visionUnavailable: true } : {}), mode, use, allowSmallDifferences: allowSmall, presetId: status?.active?.id } });
+            const started = await nativeAction<NativeJob>('operations', { kind, args: { model, resourceProfile, vision, minimax, ...(visionUnavailable ? { visionUnavailable: true } : {}), mode, use, allowSmallDifferences: allowSmall, presetId: status?.active?.id } });
             setJobId(started.id);
         } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
         finally { setBusy(false); }
@@ -75,7 +77,7 @@ export function NativeTune({ open, onClose, model, resourceProfile, vision, visi
         body = <div className="stack"><TuneOutcomeCard outcome={outcome} details={job?.state === 'error' ? (job.details || job.error) : outcome.code === 'failed' || outcome.code === 'busy_pc' ? failureDetails(job?.result as TuneResult | null, native?.hardware) : null}/>{outcome.code === 'faster' ? notice(result?.answers?.class, result?.answers?.default_repeatable) : null}</div>;
         const again = <Btn variant={ok ? undefined : 'primary'} disabled={busy || !!other} onClick={() => void start('autotune')}>{tr(outcome.code === 'faster' || outcome.code === 'already_fastest' || outcome.code === 'still_fast' ? 'Tune again' : 'Try again')}</Btn>;
         actions = <>
-            {status?.can_undo && outcome.code === 'faster' ? <Btn disabled={busy} onClick={() => void act(async () => { await tuneUndo(model, resourceProfile, vision); setJobId(''); })}>{tr("Undo")}</Btn> : null}
+            {status?.can_undo && outcome.code === 'faster' ? <Btn disabled={busy} onClick={() => void act(async () => { await tuneUndo(model, resourceProfile, vision, minimax); setJobId(''); })}>{tr("Undo")}</Btn> : null}
             {why}
             <span className="tune-actions-gap"/>
             {ok ? <>{again}<Btn variant="primary" onClick={() => { close(); go('chat'); }}>{tr(outcome.code === 'faster' ? 'Start chatting' : 'Close')}</Btn></> : <><Btn onClick={close}>{tr("Close")}</Btn>{again}</>}
@@ -106,7 +108,7 @@ export function NativeTune({ open, onClose, model, resourceProfile, vision, visi
         </div>;
         actions = <>
             {why}
-            {status?.can_undo ? <Btn disabled={busy || !!other} onClick={() => void act(async () => { await tuneUndo(model, resourceProfile, vision); })}>{tr("Undo")}</Btn> : null}
+            {status?.can_undo ? <Btn disabled={busy || !!other} onClick={() => void act(async () => { await tuneUndo(model, resourceProfile, vision, minimax); })}>{tr("Undo")}</Btn> : null}
             {active && (status?.state === 'soft' || olderEngine) ? <Btn disabled={busy || !!other} onClick={() => void start('recheck')}>{tr("Check again")}</Btn> : null}
             <Btn variant="primary" icon="gauge" disabled={block !== null} onClick={() => void start('autotune')}>{tr(active ? "Tune again" : "Start tuning")}</Btn></>;
     }

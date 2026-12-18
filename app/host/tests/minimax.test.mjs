@@ -61,3 +61,16 @@ test('a GGUF keeps its own embedded tokenizer and no calibration order', () => {
   assert(!cfg.args.includes('--cache-order'));
   assert(!cfg.args.includes('--rp-cache'));
 });
+
+test('the MiniMax CPU switch resets old calibration aliases and can disable the entire pool', () => {
+  const saved = {...base, args: [...base.args, '--pool-workers', '15', '--cpu-prefill', '1',
+    '--no-host-worker', '--host-core', 'last', '--cpu-expert-pct', '80']};
+  const input = {cards: '2,3', context: 8192};
+  const off = miniMaxConfig(saved, input).cfg.args;
+  for (const flag of ['--pool-workers', '--cpu-prefill', '--no-host-worker', '--host-core', '--cpu-expert-pct']) {
+    assert.ok(!off.includes(flag));
+  }
+  const on = miniMaxConfig(saved, {...input, cpu: true}).cfg.args;
+  assert.ok(!on.includes('--pool-workers') && !on.includes('--cpu-expert-pct'));
+  assert.equal(on[on.indexOf('--cpu-experts') + 1], 'auto');
+});
