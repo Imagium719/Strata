@@ -39,6 +39,20 @@ class MiniMaxTuning(unittest.TestCase):
         ctx.allow_placement = False
         self.assertEqual([p.arm.id for p in tune_knobs.plan_arms(ctx)[0]], ["m2_graph"])
 
+    def test_thorough_workers_follow_the_live_pool(self):
+        for workers in (2, 6, 23):
+            ctx = self.context("--cpu-experts", "auto")
+            ctx.facts = {"workers": workers, "cold_bytes": 1000}
+            planned, _ = tune_knobs.plan_arms(ctx, mode="thorough")
+            candidates = [p.args for p in planned if p.arm.id == "m2_workers_minus1"]
+            if workers == 2:
+                self.assertFalse(candidates)
+                continue
+            self.assertEqual(candidates, [{"--pool-workers": workers - 1}])
+            argv = tune_knobs.apply_to_argv(ctx.base_args, candidates[0])
+            self.assertNotIn("--cpu-experts", argv)
+            self.assertEqual(argv[argv.index("--pool-workers") + 1], str(workers - 1))
+
     def test_per_request_gates(self):
         ctx = self.context("--cpu-experts", "8")
         tuner = autotune.Tuner(SimpleNamespace(system=lambda: {}), ctx.base_args, {}, ctx,

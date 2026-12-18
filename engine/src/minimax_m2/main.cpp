@@ -72,7 +72,6 @@ using Clock = std::chrono::steady_clock;
 #endif
 constexpr size_t MiB = 1ull << 20, GiB = 1024 * MiB;
 constexpr int MaxCards = 6;
-constexpr std::array<int, MaxCards + 1> HostCuts{0, 8, 16, 28, 40, 51, 62};
 constexpr size_t ReadSize = 64 * MiB, Readers = 3;
 constexpr int Q6K = 14, Q80 = 8, F32 = 0;
 
@@ -270,7 +269,7 @@ struct Model {
     std::array<Byte, Layers * Experts> mask{};
     std::vector<float> original_bias;
     int n_cards = 0;
-    std::array<int, MaxCards + 1> cuts = HostCuts;
+    std::array<int, MaxCards + 1> cuts{};
     Card cards[MaxCards];
     Layer layers[Layers];
     Byte *embedding = nullptr, *head = nullptr;
@@ -418,10 +417,9 @@ void Model::load(const std::string& path, bool plan) {
     n_cards = helper_config.configure(visible);
     require(!elastic || n_cards == visible, "--vram-elastic needs layer splitting without helper cards");
     require(n_cards == visible || place_cold, "helpers need a MiniMax GGUF or an RP pack with --cache-order");
-    // Retain the measured split on the original mixed-card host. Equal-size
-    // cards can use balanced layer counts, including one card with all layers.
-    if (n_cards != MaxCards)
-        for (int i = 0; i <= n_cards; ++i) cuts[i] = i * Layers / n_cards;
+    // Start with even layer counts for any number of devices. The byte
+    // planner below replaces them after measuring each card's free VRAM.
+    for (int i = 0; i <= n_cards; ++i) cuts[i] = i * Layers / n_cards;
     add(0, "token_embd.weight", Q80, {Hidden, Vocab});
     add(n_cards - 1, "output_norm.weight", F32, {Hidden});
     add(n_cards - 1, "output.weight", Q6K, {Hidden, Vocab});

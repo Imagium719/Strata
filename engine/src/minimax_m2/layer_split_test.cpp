@@ -40,6 +40,13 @@ int main() {
         } catch (const exception&) {}
     }
 
+    // Putting the large cards last or first should move the split with them.
+    vector<LayerBytes> mixed(62, {1, 9});
+    if (split_by_bytes(mixed, vector<size_t>{50, 70, 90, 110, 130, 170}) !=
+        vector<int>{0, 5, 12, 21, 32, 45, 62}) return 7;
+    if (split_by_bytes(mixed, vector<size_t>{170, 130, 110, 90, 70, 50}) !=
+        vector<int>{0, 17, 30, 41, 50, 57, 62}) return 8;
+
     mt19937 gen(7001);
     for (int n = 3; n <= 16; ++n) {
         for (int t = 0; t < 200; ++t) {

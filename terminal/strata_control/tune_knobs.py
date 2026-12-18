@@ -98,6 +98,9 @@ ARMS: tuple[Arm, ...] = (
     Arm("m2_cpu_prefill", "Use CPU workers for single-row prompt experts", "placement", {"--cpu-prefill": 1},
         families=("minimax-m2",), backends=("cuda",), classes=("M",), needs=("cold_experts", "cpu_pool"),
         metric="prompt"),
+    Arm("m2_workers_minus1", "Leave one more CPU core free", "placement", {},
+        families=("minimax-m2",), backends=("cuda",), classes=("M",), needs=("cold_experts", "cpu_pool"),
+        dynamic={"--pool-workers": "workers-1"}, deep_only=True),
     Arm("m2_host_last", "Run the control thread on the last CPU core", "exact", {"--host-core": "last"},
         families=("minimax-m2",), backends=("cuda",), classes=("M",), needs=("cold_experts", "cpu_pool"),
         deep_only=True),
@@ -563,9 +566,12 @@ def apply_to_argv(argv: Sequence[str], args: dict[str, Any], bool_flags: frozens
     `bool_flags`: the engine's flags that take no value."""
     out = list(argv)
     for flag, value in args.items():
+        aliases = {flag}
+        if flag in ("--cpu-experts", "--pool-workers") and ("--cpu-experts" in out or "--cpu-experts" in args):
+            aliases.update(("--cpu-experts", "--pool-workers"))
         i = 0
         while i < len(out):
-            if out[i] == flag:
+            if out[i] in aliases:
                 del out[i:i + 1 + _value_count(out, i, bool_flags)]
             else:
                 i += 1
