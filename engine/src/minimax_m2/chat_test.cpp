@@ -2,6 +2,7 @@
 // allocating the model. Count positions and check the actual wire responses.
 #include "cpu_experts.hpp"
 #include "sampler.hpp"
+#include "lookup.hpp"
 #include "sessions.hpp"
 #include "strata/core/serve_input.hpp"
 #include <chrono>
@@ -28,13 +29,15 @@ std::vector<int> parse_ids(const std::string& input, size_t) {
 
 struct Model {
     int stride = 256, capacity = 32, eos = 200020;
+    int suffix = 0, lookup_t = 4;
     std::unique_ptr<CpuExperts> cpu_experts;
     std::unique_ptr<mm2::Sessions> sessions;
     struct Stats { size_t misses = 0, bytes = 0, exchange = 0, uploads = 0, cpu = 0; };
     Stats take_stats() { return {}; }
     std::vector<std::pair<int, int>> chunks;
 
-    void forward(const int*, int count, int start, int, std::vector<float>* scores, bool prompt,
+    int widest = 0;
+    void forward(const int* input, int count, int start, int, std::vector<float>* scores, bool prompt,
                  void* = nullptr, const std::function<void(int)>& progress = {}) {
         std::fill(scores->begin(), scores->end(), 0.f);
         if (prompt) {
@@ -42,6 +45,13 @@ struct Model {
             (*scores)[5] = 3.f;
             (*scores)[6] = 2.f;
             progress(count);
+        } else if (suffix) {
+            widest = std::max(widest, count);
+            if (scores->size() != size_t(count) * Vocab) throw std::runtime_error("wrong head batch");
+            for (int t = 0; t < count; ++t) {
+                const int next = input[t] == 5 ? 7 : input[t] == 7 ? 22 : eos;
+                (*scores)[size_t(t) * Vocab + next] = 10.f;
+            }
         } else {
             (*scores)[eos] = 10.f;
         }
@@ -76,4 +86,23 @@ int main() {
     if (wire.find("T 6\nLP ") == std::string::npos || wire.find(" 5:") == std::string::npos ||
         wire.find("T 7\nLP ") == std::string::npos || wire.find("ERR logit_bias") == std::string::npos) return 3;
     if (model.chunks != std::vector<std::pair<int, int>>{{0, 3}, {2, 1}, {1, 1}}) return 2;
+
+    fixture::Model speculative;
+    speculative.suffix = 3;
+    // After 5, draft 7,8,9. The target agrees on 7 then replaces 8 with 22.
+    // A later request may only reuse what actually made it through the target.
+    std::istringstream repeated("GEN 7 1,2,3,5,7,8,9,1,2,3\n"
+                                "GEN 1 1,2,3,5,7,8,9,1,2,3,5,7,8,9\nQUIT\n");
+    std::ostringstream replies;
+    input = std::cin.rdbuf(repeated.rdbuf());
+    output = std::cout.rdbuf(replies.rdbuf());
+    fixture::chat_loop(speculative, true);
+    std::cin.rdbuf(input);
+    std::cout.rdbuf(output);
+    if (speculative.widest < 2 ||
+        replies.str().find("T 5\nT 7\nT 22\nT 200020\nDONE 4 10 ") == std::string::npos ||
+        replies.str().find("RESUME 12\n") == std::string::npos) {
+        std::cerr << replies.str();
+        return 4;
+    }
 }

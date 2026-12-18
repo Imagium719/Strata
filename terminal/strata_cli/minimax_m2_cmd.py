@@ -24,6 +24,8 @@ def add_parser(sp):
     p.add_argument("--vram-mib", type=int, help="optional per-card VRAM cap")
     p.add_argument("--decode-graph", action="store_true",
                    help="use CUDA graphs to run resident experts while the CPU handles misses")
+    p.add_argument("--suffix-draft", type=int, help="draft from an earlier suffix of at least N tokens (3..32)")
+    p.add_argument("--lookup-max-t", type=int, default=8, help="verification window including the input (2..8)")
     p.add_argument("--fixed-expert-cache", action="store_true",
                    help="keep the initial expert placement for comparisons across requests")
     p.add_argument("--cpu-experts", type=_workers, metavar="WORKERS|auto",
@@ -89,6 +91,10 @@ def config(a):
         args.extend(["--kv-resident", str(a.kv_resident)])
     if a.decode_graph:
         args.append("--decode-graph")
+    if a.suffix_draft is not None:
+        if not 3 <= a.suffix_draft <= 32 or not 2 <= a.lookup_max_t <= min(8, a.prefill_batch):
+            raise ValueError("--suffix-draft expects 3..32, --lookup-max-t expects 2..8 within --prefill-batch")
+        args.extend(["--suffix-draft", str(a.suffix_draft), "--lookup-max-t", str(a.lookup_max_t)])
     if a.cpu_experts is not None:
         if a.cpu_experts != "auto" and not 1 <= a.cpu_experts <= 256:
             raise ValueError("--cpu-experts expects 1..256 workers")

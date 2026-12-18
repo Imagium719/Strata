@@ -12,7 +12,7 @@ add_library(strata_minimax_m2 STATIC batch_moe.cpp kv_storage.cpp sessions.cpp c
   # and trigonometry here. The parent kernel target enables fast math.
   ../kernels/cuda/native_qsa.cu ../kernels/cuda/native_moe.cu ../kernels/cuda/native_rope.cu)
 target_include_directories(strata_minimax_m2 PUBLIC ../ling32 PRIVATE ../../third_party/ggml)
-target_link_libraries(strata_minimax_m2 PUBLIC strata_engine CUDA::cudart Threads::Threads)
+target_link_libraries(strata_minimax_m2 PUBLIC strata_engine strata_spec CUDA::cudart Threads::Threads)
 target_compile_options(strata_minimax_m2 PRIVATE
   $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-Xcompiler=-ffunction-sections,-fdata-sections>
   $<$<COMPILE_LANGUAGE:CXX>:-ffunction-sections;-fdata-sections>)

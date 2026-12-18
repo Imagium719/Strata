@@ -8,6 +8,7 @@
 #include "expert_offsets.hpp"
 #endif
 #include "layer_split.hpp"
+#include "lookup.hpp"
 #include "kv_storage.hpp"
 #include "ling32_kernels.hpp"
 #include "ops.hpp"
@@ -157,7 +158,7 @@ struct Card {
     int *positions, *ids, *indices, *tokens, *groups;
     unsigned long long* pointers;
     unsigned long long host_pointers[Top];
-    void init(int id, size_t biggest, int capacity, int stride, bool output, Kv mode, bool fast_experts) {
+    void init(int id, size_t biggest, int capacity, int stride, int output_rows, Kv mode, bool fast_experts) {
         GPU(cudaSetDevice(id));
         cudaDeviceProp prop{};
         GPU(cudaGetDeviceProperties(&prop, id));
@@ -176,7 +177,7 @@ struct Card {
         att = allocate<float>(capacity * Q);
         if (stride > ShortContext) attention_scratch = allocate<float>(AttentionScratch);
         tmp = allocate<float>(capacity * Hidden);
-        logits = allocate<float>(std::max(output ? Vocab : 0, capacity * Experts));
+        logits = allocate<float>(std::max(output_rows * Vocab, capacity * Experts));
         weights = allocate<float>(capacity * Top);
         parts = allocate<float>(Top * Hidden);
         positions = allocate<int>(pos_table.size());
@@ -223,6 +224,7 @@ struct StudyRequest {
 
 struct Model {
     int stride = Context;
+    int suffix = 0, lookup_t = Lookup::MaxRows;
     size_t vram_cap = 0;
     int cpu_workers = 0, cpu_percent = 0, cpu_prefill = 0;
     bool auto_workers = false, auto_cpu = false;
@@ -478,7 +480,8 @@ void Model::load(const std::string& path, bool plan) {
     std::vector<size_t> budgets(n_cards);
     for (int d = 0; d < n_cards; d++) {
         Card& c = cards[d];
-        c.init(d, biggest, capacity, stride, d + 1 == n_cards, mode, fast_experts);
+        c.init(d, biggest, capacity, stride, d + 1 == n_cards ? (suffix ? lookup_t : 1) : 0,
+               mode, fast_experts);
         if (decode_graph)
             c.graph.init({c.ids, c.indices, c.tokens, c.norm, c.weights, c.parts, c.tmp, c.staging, c.quant,
                           c.scratch, biggest});
@@ -962,9 +965,13 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
             req->measure(row, logits);
         }
     } else if (scores) {
-        K::native_qsa_rms_norm_weighted(c.x + (rows - 1) * Hidden, final_norm, c.norm, Hidden, 1, 1e-6f, s);
-        K::native_q6_k_f32(head, c.norm, c.quant, c.logits, Hidden, Vocab, 1, s);
-        GPU(cudaMemcpyAsync(scores->data(), c.logits, Vocab * sizeof(float), cudaMemcpyDeviceToHost, s));
+        // A prompt needs just its last row. A verify window needs all rows.
+        const int count = int(scores->size() / Vocab);
+        require(count >= 1 && count <= rows && count <= (suffix ? lookup_t : 1) &&
+                scores->size() == size_t(count) * Vocab, "invalid output head batch");
+        K::native_qsa_rms_norm_weighted(c.x + (rows - count) * Hidden, final_norm, c.norm, Hidden, count, 1e-6f, s);
+        K::native_q6_k_f32(head, c.norm, c.quant, c.logits, Hidden, Vocab, count, s);
+        GPU(cudaMemcpyAsync(scores->data(), c.logits, scores->size() * sizeof(float), cudaMemcpyDeviceToHost, s));
     }
     GPU(cudaStreamSynchronize(s));
 }
@@ -1200,7 +1207,11 @@ int main(int argc, char** argv) try {
             require(i + 1 < argc, "missing value for " + arg);
             return argv[++i];
         };
-        if (arg == "--cpu-experts") {
+        if (arg == "--suffix-draft") {
+            model.suffix = number(value(), 3, 32);
+        } else if (arg == "--lookup-max-t") {
+            model.lookup_t = number(value(), 2, Lookup::MaxRows);
+        } else if (arg == "--cpu-experts") {
             const std::string workers = value();
             model.auto_workers = workers == "auto";
             if (!model.auto_workers) model.cpu_workers = number(workers, 1, 256);
@@ -1309,6 +1320,8 @@ int main(int argc, char** argv) try {
     const char* fixed = std::getenv("STRATA_MM2_RESIDENT_GRAPH");
     model.resident_graph = model.decode_graph && (!fixed || std::string_view(fixed) != "0");
 #endif
+    require(!model.suffix || ((serve || plan) && model.capacity >= model.lookup_t),
+            "--suffix-draft needs --serve and --prefill-batch at least --lookup-max-t");
     require(!model.decode_graph || chat || plan, "--decode-graph requires chat, serve or plan");
     if (model.decode_graph) std::cerr << "CUDA graphs for single-token decode and resident experts\n";
     if (model.auto_workers) {

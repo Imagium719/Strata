@@ -74,7 +74,8 @@ void chat_loop(Model& model, bool serve) {
         in.start(/*reset_on_gen=*/true);
         std::cout << "INFO engine=strata-minimax-m2 arch=minimax-m2 backend=cuda layers=" << Layers
                   << " vocab=" << Sampler::TokenCount << " chunk=" << model.capacity
-                  << " session_reuse=1 logit_bias=1 images=0 spec=off\nREADY " << model.stride << " stop" << std::endl;
+                  << " session_reuse=1 logit_bias=1 images=0 spec=" << (model.suffix ? "lookup" : "off")
+                  << "\nREADY " << model.stride << " stop" << std::endl;
     } else std::cout << "READY" << std::endl;
     History history;
     auto& cached = history.ids;
@@ -135,30 +136,56 @@ void chat_loop(Model& model, bool serve) {
         if (!serve) std::cout << "PREFIX " << start << std::endl;
         std::string reason = "length";
         bool closed = false;
-        int fed = 0, made = 0;
+        int fed = 0, made = 0, verified = 0, accepted = 0, offered = 0;
+        std::unique_ptr<mm2::Lookup> lookup;
+        std::vector<float> window;
+        if (model.suffix)
+            lookup = std::make_unique<mm2::Lookup>(model.suffix, model.lookup_t, model.stride, cached);
         std::vector<float> raw;
         CpuExperts::DecodeHost host(model.cpu_experts.get());
         while (made < q.limit) {
             if (in.stop.load()) { reason = "cancel"; break; }
-            if (made) {
-                model.forward(&cached.back(), 1, n+fed, 1, &scores, false);
-                ++fed;
+            const bool decode = made != 0;
+            const auto round = Clock::now();
+            const int rows = decode && lookup ? lookup->prepare(n+fed, cached.back(), q.limit-made) : 1;
+            if (decode) {
+                if (rows == 1) model.forward(&cached.back(), 1, n+fed, 1, &scores, false);
+                else {
+                    window.resize(size_t(rows) * Vocab);
+                    model.forward(lookup->input.data(), rows, n+fed, rows, &window, false);
+                }
+                verified += rows;
+                offered += rows - 1;
             }
-            if (q.logprobs >= 0) raw = scores;
-            int token = q.sampler.next(scores, cached);
-            if (!closed && q.cap && made == q.cap && token != model.eos) token = EndThink;
-            closed |= token == EndThink;
-            std::cout << (serve ? "T " : "TOKEN ") << token;
-            if (q.logprobs >= 0)
-                std::cout << '\n' << Sampler::probabilities(raw, token, q.logprobs, q.allowed);
-            std::cout << std::endl;
-            ++made;
-            if (!serve) {
-                if (!std::getline(std::cin, line)) return;
-                require(line == "+" || line == "-", "expected a chat acknowledgement");
+            int matches = 0;
+            for (int i = 0; i < rows; ++i) {
+                if (in.stop.load()) { reason = "cancel"; break; }
+                fed += decode;
+                if (rows > 1) std::copy_n(window.data() + size_t(i) * Vocab, Vocab, scores.begin());
+                if (q.logprobs >= 0) raw = scores;
+                int token = q.sampler.next(scores, cached);
+                if (!closed && q.cap && made == q.cap && token != model.eos) token = EndThink;
+                closed |= token == EndThink;
+                std::cout << (serve ? "T " : "TOKEN ") << token;
+                if (q.logprobs >= 0)
+                    std::cout << '\n' << Sampler::probabilities(raw, token, q.logprobs, q.allowed);
+                std::cout << std::endl;
+                ++made;
+                if (!serve) {
+                    if (!std::getline(std::cin, line)) return;
+                    require(line == "+" || line == "-", "expected a chat acknowledgement");
+                }
+                if ((!serve && line == "-") || token == model.eos) { reason = "stop"; break; }
+                if (made < q.limit) cached.push_back(token);
+                if (lookup) lookup->index.append(token);
+                if (i + 1 == rows || token != lookup->input[i+1]) break;
+                ++matches;
             }
-            if ((!serve && line == "-") || token == model.eos) { reason = "stop"; break; }
-            if (made < q.limit) cached.push_back(token);
+            accepted += matches;
+            if (decode && lookup)
+                lookup->observe(matches, std::chrono::duration<double, std::milli>(Clock::now()-round).count());
+            if (reason != "length") break;
+            // KV beyond the verified prefix is overwritten by the next forward.
         }
         // The last emitted token has no KV until it has gone through forward().
         cached.resize(q.reuse ? read+fed : 0);
@@ -170,6 +197,8 @@ void chat_loop(Model& model, bool serve) {
                   << " prompt_misses=" << prompt_stats.misses << " prompt_bytes=" << prompt_stats.bytes
                   << " prompt_swaps=" << prompt_stats.exchange << " decode_misses=" << stats.misses
                   << " decode_bytes=" << stats.bytes << " decode_swaps=" << stats.exchange;
+        if (lookup) std::cerr << " drafts_accepted=" << accepted << " drafts_offered=" << offered
+                              << " verified=" << verified;
         if (prompt_stats.cpu) std::cerr << " prompt_cpu=" << prompt_stats.cpu;
         if (stats.cpu) std::cerr << " decode_cpu=" << stats.cpu << " decode_cpu_result_bytes="
                                  << stats.cpu*Hidden*sizeof(float);
@@ -177,9 +206,10 @@ void chat_loop(Model& model, bool serve) {
         if (serve) {
             // A streamed miss is already in lookups. Strata reserves offloaded
             // for routes that bypass this cache entirely (e.g. peer compute).
-            const size_t lookups = size_t(fed)*Top*Layers;
+            // All rows actually computed, including the tail of a rejected window.
+            const size_t lookups = size_t(verified)*Top*Layers;
             std::cout << "DONE " << made << " " << n << " " << prompt_ms << " " << decode_ms << " " << reason
-                      << " 0 0 " << start << " " << lookups-stats.misses << " " << lookups << " " << stats.uploads
+                      << " " << accepted << " " << offered << " " << start << " " << lookups-stats.misses << " " << lookups << " " << stats.uploads
                       << " 0 0 " << read-start << " 0 chunk=" << model.capacity
                       << " experts_streamed=" << prompt_stats.uploads << std::endl;
         } else std::cout << "END " << reason << std::endl;
