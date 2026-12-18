@@ -114,6 +114,7 @@ export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnG
   const foldedOpen = moreOpen || !top.length || more.some(v => v.id === selectedId);
 
   const need = (v: CatalogVersion, technical: boolean) => {
+    if (v.sourceFamily === "minimax-m2") return gb(v.download_gb);
     const size = typeof v.fit_gb === 'number' && Number.isFinite(v.fit_gb) ? v.fit_gb : fitOn(v, hardware, true, cache).memoryGb;       // the files without the lookup table: the figure the label uses
     if (technical) return tr("{0} RAM + VRAM", [gb(size)]);
     return tr("Needs {0} of memory", [whole(size)]);

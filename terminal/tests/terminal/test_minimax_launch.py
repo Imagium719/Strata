@@ -131,6 +131,45 @@ class MiniMaxLaunch(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "SHA-256"):
                 bundle.install(setup, mock.Mock())
 
+    def test_local_preview_and_registration(self):
+        from tools.strata_mcp import Strata, Tools
+        from strata_control import minimax_install, models
+
+        check = models.plan_import(str(self.root))
+        self.assertEqual(check["file_kind"], "m2rp")
+        self.assertEqual(check["candidate_selection"]["family"], bundles.FAMILY)
+        directory = self.root.parent / "install"
+        directory.mkdir(exist_ok=True)
+        owner = Strata(directory, Path(__file__).resolve().parents[2])
+        tools = Tools(owner)
+        args = dict(family=bundles.FAMILY, model=bundles.MODEL, gguf_dir=str(self.root),
+                    gpus="1,0", context=8192, kv="int8")
+        plan = tools.call("strata_install", args)
+        self.assertEqual(plan["plan"]["download_gb"], 0)
+        self.assertFalse(owner.configs())
+
+        # A fake source executable stands in for the optional CUDA build.
+        from strata_cli.launch import minimax
+        make = minimax.config
+        def test_config(*a, **kw):
+            return {**make(*a, **kw), "exe": sys.executable}
+        with mock.patch.object(minimax, "config", side_effect=test_config), mock.patch("sys.platform", "linux"):
+            response = tools.call("strata_install", {**args, "confirm": True})
+        self.assertEqual(response["install"]["run_id"], minimax_install.identifier(self.root))
+        file, = owner.configs()
+        row = owner.describe_config(file)
+        self.assertTrue(row["ready"])
+        self.assertEqual((row["gpu"], row["context"], row["kv"]), ([1, 0], 8192, "int8"))
+        self.assertFalse(row["settings_epoch"]["stale"])
+        self.assertEqual(row["base_family"], bundles.FAMILY)
+        self.assertEqual([x["path"] for x in owner.removal_plan(file)["remove"]], [str(file)])
+        (self.root / "small.order").unlink()
+        self.assertFalse(owner.describe_config(file)["ready"])
+
+    def test_status_one_json_document(self):
+        with mock.patch("strata_cli.launch.cmd.running_launches", return_value=[{"name": "m2", "state": "ready", "url": "local"}]):
+            self.assertEqual(self.cli("--status")["running"][0]["name"], "m2")
+
     def test_invalid_manifest(self):
         for name in ("../bad.m2rp", "/bad.m2rp", "//evil.invalid/a.m2rp", "cache?key=.m2rp"):
             invalid = {**self.meta, "model": name, "sha256": {**self.meta["sha256"], name: "1"*64}}

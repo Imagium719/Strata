@@ -167,7 +167,7 @@ def context_flags(arch) -> tuple[str, ...]:
     """The flags a run config of this engine spells its context with, in the order they are tried (each engine spells it its own way).  The Qwen4-35B-A3B engine (`qwen4exp_q4_lite`) takes it three ways:
     `--max-ctx` (the .strata tiers, qwen4_family.STRATA_BUILD_FLAGS), `--max-context` (the GGUF builds and the main route) and `--ctx`; it was read as `--ctx` only, so the app saw no context for any of
     them and its Load model ran the whole setup again (W1-14: a re-run that also fetched a newer engine).  The ONE table of both readers (this file and tools/strata_mcp.py)."""
-    if arch == "hy4-flash":
+    if arch in ("hy4-flash", "minimax-m2"):
         return ("--context",)
     if arch == "ling32":
         return ("--ctx",)
@@ -984,7 +984,13 @@ def plan_import(raw_path: str) -> dict:
         details = path.stat()
     except OSError:
         raise ProfileError("model import path does not exist (or is a link to something that is gone)", 5) from None
-    from strata_control import retired
+    from strata_control import minimax_bundle, retired
+    if minimax_bundle.matches(str(path)):
+        from strata_control import minimax_install
+        try:
+            return minimax_install.preview(str(path))
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise ProfileError(f"Cannot read this MiniMax bundle: {exc}", 5) from exc
     if retired.folder_reason(path):                    # DeepSeek files: named, never set up (strata_control/retired.py)
         raise ProfileError(retired.own_files(path), 5)
     notes: list[str] = []

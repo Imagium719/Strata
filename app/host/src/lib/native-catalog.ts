@@ -42,12 +42,12 @@ export const INKLING_FAMILY='inkling-2-mini';
 /** inclusionAI Ling-3.2-Air (setup.py LING32_FAMILIES, its own shape engine strata-ling32): one build, SQ-96. */
 export const LING_FAMILY='ling-3.2-air';
 /** The groups that run on their own native `.strata` program (host: server/native-strata.mjs): Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air, Qwen4-35B-A3B. */
-export const isNativeStrataFamily=(group?:string)=>group===HY4_FAMILY||group===INKLING_FAMILY||group===LING_FAMILY||group===QWEN4_FAMILY;
+export const isNativeStrataFamily=(group?:string)=>group==="minimax-m2"||group===HY4_FAMILY||group===INKLING_FAMILY||group===LING_FAMILY||group===QWEN4_FAMILY;
 /** Display groups are distinct from the engine's installation family IDs. */
 export function nativeCatalogModels(families:NativeFamily[],installed?:readonly CustomRow[]|null):CatalogModel[]{
  // The person's own builds (installed rows with custom:true) are versions of their parent model, listed after the official ones.
  const official=officialCatalogModels(families);
- return official.length?withCustomBuilds(official,installed):official;
+ return official.length||installed?.some(m=>m.base_family==='minimax-m2')?withCustomBuilds(official,installed):official;
 }
 function officialCatalogModels(families:NativeFamily[]):CatalogModel[]{
  if(!families.length)return[];

@@ -1,3 +1,4 @@
+import { initialMiniMax, MiniMaxOptions } from './MiniMaxOptions';
 import { tr } from '../lib/i18n';
 import { useEffect, useState } from 'react';
 import { Screen } from './layout';
@@ -15,7 +16,7 @@ import { UseModelFiles } from './UseModelFiles';
 import { cleanDisplayName, customTarget, suggestedDisplayName } from '../lib/custom-models';
 
 /** `custom`: the files are not a build Strata publishes (a fine-tune, a merge, another maker's quantization) but have the layout of a model its engines run: they are used in place under a name the person chooses. */
-interface Preview { path: string; preview: { model_dir?: string; setup_path?: string; file_kind?: 'gguf' | 'strata'; plain_issues?: string[]; already_set_up?: { data_dir?: string | null; pack?: string | null } | null; file_count: number; total_bytes: number; file_set_status: string; issues: string[]; messages?: string[]; projectors?: { name: string; status: string; pinned: boolean; plain: string }[]; reads_pictures?: boolean; candidate_selection: { family: string; model: string; custom?: boolean; launch_only?: boolean; suggested_label?: string; family_title?: string; base_family?: string; base_model?: string } | null } }
+interface Preview { path: string; preview: { model_dir?: string; setup_path?: string; file_kind?: 'gguf' | 'strata' | 'm2rp'; context?: number; plain_issues?: string[]; already_set_up?: { data_dir?: string | null; pack?: string | null } | null; file_count: number; total_bytes: number; file_set_status: string; issues: string[]; messages?: string[]; projectors?: { name: string; status: string; pinned: boolean; plain: string }[]; reads_pictures?: boolean; candidate_selection: { family: string; model: string; custom?: boolean; launch_only?: boolean; suggested_label?: string; family_title?: string; base_family?: string; base_model?: string } | null } }
 
 /** The model families Strata's own engines run, in the words of the unsupported-variant message. */
 export const SUPPORTED_FAMILIES_TEXT = 'Strata runs Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, HY-4 Flash and Inkling-2-Mini, and compatible fine-tunes and quantizations of them. Download one from Models, or choose its .strata or .gguf files.';
@@ -36,7 +37,7 @@ export function problem(issues: string[]): { message: string; next: string } {
 
 /** "Use local model files": choose the folder of a model you already have, or one .strata or .gguf file, Strata checks it, and prepares and loads it without copying
  *  or downloading the model files. The same page layout and cards as the optimized models page. */
-export function CustomLocalModel({ onBack, initialPath = '' }: { onBack: () => void; initialPath?: string }) {
+export function CustomLocalModel({ onBack, initialPath = '', miniMaxOnly = false }: { onBack: () => void; initialPath?: string; miniMaxOnly?: boolean }) {
     const native = useNative(), ime = useImeKeys();
     const [typed, setTyped] = useState(''), [checked, setChecked] = useState<Preview | null>(null), [pending, setPending] = useState(false), [error, setError] = useState(''), [jobId, setJobId] = useState('');
     const job = native?.jobs.find(j => j.id === jobId);
@@ -44,6 +45,8 @@ export function CustomLocalModel({ onBack, initialPath = '' }: { onBack: () => v
     const [label, setLabel] = useState('');
     const selection = checked?.preview.candidate_selection;
     const isCustom = selection?.custom === true;
+    const isMiniMax = selection?.family === 'minimax-m2';
+    const [minimax, setMiniMax] = useState(() => initialMiniMax(native?.hardware?.gpus));
     const usable = !!checked && checked.preview.file_set_status === 'plausible' && !!selection;
     /* Hy4-Flash GGUF files (NVIDIA builds): the checker accepts them but this release starts them from the terminal only (`strata launch`, the line is in the checker's messages), so there is no Prepare and load here. */
     const launchOnly = selection?.launch_only === true;
@@ -57,6 +60,8 @@ export function CustomLocalModel({ onBack, initialPath = '' }: { onBack: () => v
             const result = await api.post<Preview & { cancelled?: boolean }>('/api/native/local/preview', { path });
             if (!result.cancelled) {
                 setChecked(result);
+                if (result.preview.file_kind === 'm2rp')
+                    setMiniMax(initialMiniMax(native?.hardware?.gpus, result.preview.context));
                 setTyped(result.path);
                 setLabel(suggestedDisplayName(result.preview.candidate_selection?.suggested_label, result.path));
             }
@@ -75,6 +80,13 @@ export function CustomLocalModel({ onBack, initialPath = '' }: { onBack: () => v
         setPending(true);
         setError('');
         try {
+            if (isMiniMax) {
+                const result = await nativeAction<NativeJob>('operations', { kind: 'install', args: {
+                    family: selection.family, model: selection.model, gguf_dir: checked.preview.model_dir, minimax, loadAfter: true,
+                } });
+                setJobId(result.id);
+                return;
+            }
             const isInkling = selection.family === 'inkling-2-mini';
             // A custom build is used from the very file that was picked (the folder can hold the official files too); it is saved under the name the person chose, never over the official build of the same size.
             const localTarget = checked.preview.setup_path ?? (isCustom ? customTarget(checked.path, checked.preview.model_dir, true) : isInkling && /\.(gguf|strata)$/i.test(checked.path) ? checked.path : (checked.preview.model_dir ?? checked.path));
@@ -91,17 +103,18 @@ export function CustomLocalModel({ onBack, initialPath = '' }: { onBack: () => v
     return <Screen plainHeader title={tr("Models")} actions={<Btn onClick={onBack}>{tr("Back")}</Btn>}>
   <div className="native-model-layout">
    <div className="stack stack--lg">
-    <section className="st-card native-choice"><h2 className="h3">{tr("Use local model files (.strata or .gguf)…")}</h2>
-     <p className="small muted">{tr("Already have a supported model on this computer, such as a compatible fine-tune or quantization? Choose the folder that holds its files, or one of its .strata or .gguf files. Strata checks them, prepares the model and loads it. Nothing is copied or downloaded, and your files are never changed.")}</p>
-     <label className="input-field"><span>{tr("Folder with the model files, or one .strata or .gguf file")}</span><input className="st-input" value={typed} placeholder={tr("Full path to the folder or the file")} spellCheck={false} onChange={e => setTyped(e.target.value)} {...ime.events} onKeyDown={e => { if (ime.owns(e)) return; if (e.key === 'Enter' && typed.trim()) void check(typed); }}/></label>
+    <section className="st-card native-choice"><h2 className="h3">{miniMaxOnly || isMiniMax ? tr("Use a local MiniMax M2.7 bundle (.m2rp)") : tr("Use local model files (.strata or .gguf)…")}</h2>
+     <p className="small muted">{miniMaxOnly || isMiniMax ? tr("Choose a folder with model.json and the .m2rp weights. Strata reads the bundle in place. Build the Linux CUDA engine before loading.") : tr("Already have a supported model on this computer, such as a compatible fine-tune or quantization? Choose the folder that holds its files, or one of its .strata or .gguf files. Strata checks them, prepares the model and loads it. Nothing is copied or downloaded, and your files are never changed.")}</p>
+     <label className="input-field"><span>{miniMaxOnly || isMiniMax ? tr("Bundle folder or .m2rp file") : tr("Model folder or a .strata, .gguf or .m2rp file")}</span><input className="st-input" value={typed} placeholder={tr("Full path to the folder or the file")} spellCheck={false} onChange={e => setTyped(e.target.value)} {...ime.events} onKeyDown={e => { if (ime.owns(e)) return; if (e.key === 'Enter' && typed.trim()) void check(typed); }}/></label>
      <div className="native-settings-actions"><Btn icon="folder" disabled={pending || !!active} onClick={() => void check('')}>{tr("Choose folder")}</Btn><Btn disabled={pending || !typed.trim() || !!active} onClick={() => void check(typed)}>{tr(pending && !jobId ? 'Checking…' : 'Check files')}</Btn></div>
     </section>
     {tr(checked ? <section className="st-card native-choice">{tr(usable ? <>
       <h2 className="h3">{tr(selection?.family_title ?? family?.title ?? 'Model found')}{tr(isCustom ? <> <span className="version-tag">{tr("Custom")}</span></> : null)}</h2>
-      <p><strong>{tr(isCustom ? 'Custom build' : version ? catalogVersionLabel(version) : selection?.model ?? '')}</strong> · {tr(isCustom ? (version ? `${tr('Closest build:')} ${catalogVersionLabel(version)}` : selection?.model ?? '') : selection?.model ?? '')}</p>
+      {!isMiniMax && <p><strong>{tr(isCustom ? 'Custom build' : version ? catalogVersionLabel(version) : selection?.model ?? '')}</strong> · {tr(isCustom ? (version ? `${tr('Closest build:')} ${catalogVersionLabel(version)}` : selection?.model ?? '') : selection?.model ?? '')}</p>}
       {tr(isCustom ? <label className="input-field local-model-name"><span>{tr("Display name")}</span><input className="st-input" aria-label={tr("Display name")} value={label} maxLength={80} spellCheck={false} disabled={pending || !!active} onChange={e => setLabel(e.target.value)}/><small className="muted">{tr("This is how the model is listed in Strata. Your files stay where they are.")}</small></label> : null)}
       <p className="small muted">{tr("{0} files · {1}", [checked.preview.file_count, sizeGb(checked.preview.total_bytes / 1024 ** 3)])}</p>
       {tr(checked.preview.messages?.map(m => <p className="small muted" key={m}>{tr(m)}</p>))}
+      {isMiniMax && <MiniMaxOptions value={minimax} change={setMiniMax} disabled={pending || !!active}/>}
       {tr(launchOnly ? null : <div className="native-model-actions"><Btn variant="primary" icon="models" disabled={pending || !!active || (isCustom && !cleanDisplayName(label))} onClick={() => void prepare()}>{tr(pending ? 'Checking…' : 'Prepare and load')}</Btn></div>)}
      </> : <>
       <h2 className="h3">{tr(found!.message)}</h2>
@@ -113,7 +126,7 @@ export function CustomLocalModel({ onBack, initialPath = '' }: { onBack: () => v
     {tr(active ? <NativeProgress job={active}/> : job?.state === 'error' ? <ErrorNotice message={job.error ?? job.summary} detail={job.details}/> : job?.state === 'done' ? <p className="small" role="status"><Icon name="check" size={15}/> {tr(job.summary)}</p> : null)}
     {tr(error ? <ErrorNotice message={error}/> : null)}
    </div>
-   <aside className="stack stack--lg"><section className="st-card"><h2 className="h4">{tr("This computer")}</h2><p>{tr(native?.hardware?.ram_gb || '—')}{tr(" GB RAM")}</p>{tr(native?.hardware?.gpus.length ? native.hardware.gpus.map(g => <p className="small" key={g.index}>{tr(g.name)} · {tr(g.vram_gb)}{tr(" GB")}</p>) : null)}</section></aside>
+   <aside className="stack stack--lg"><section className="st-card"><h2 className="h4">{tr("This computer")}</h2><p>{tr(native?.hardware?.ram_gb || '—')}{tr(" GB RAM")}</p>{tr(native?.hardware?.gpus.length ? native.hardware.gpus.map(g => <p className="small" key={g.index}>{(isMiniMax || miniMaxOnly) && <strong>GPU {g.index} · </strong>}{tr(g.name)} · {tr(g.vram_gb)}{tr(" GB")}</p>) : null)}</section></aside>
   </div>
  </Screen>;
 }
@@ -122,12 +135,16 @@ export function CustomLocalModel({ onBack, initialPath = '' }: { onBack: () => v
 export function NativeLocalModel({ onBack }: { onBack: () => void }) {
     const native = useNative();
     const [custom, setCustom] = useState<string | null>(null);
+    const [miniMaxOnly, setMiniMaxOnly] = useState(false);
     if (custom !== null)
-        return <CustomLocalModel onBack={() => setCustom(null)} initialPath={custom}/>;
+        return <CustomLocalModel onBack={() => { setCustom(null); setMiniMaxOnly(false); }} initialPath={custom} miniMaxOnly={miniMaxOnly}/>;
     const initial = parseLocation(window.location.hash).query.get('path') ?? '';
     return <Screen plainHeader title={tr("Models")} actions={<Btn onClick={onBack}>{tr("Back")}</Btn>}>
   <div className="native-model-layout">
-   <UseModelFiles onBack={onBack} onCustom={setCustom} initialPath={initial}/>
+   <div className="stack stack--lg">
+    <Btn variant="ghost" onClick={() => { setMiniMaxOnly(true); setCustom(''); }}>{tr("Use a local MiniMax M2.7 bundle (.m2rp)")}</Btn>
+    <UseModelFiles onBack={onBack} onCustom={setCustom} initialPath={initial}/>
+   </div>
    <aside className="stack stack--lg"><section className="st-card"><h2 className="h4">{tr("This computer")}</h2><p>{tr(native?.hardware?.ram_gb || '—')}{tr(" GB RAM")}</p>{tr(native?.hardware?.gpus.length ? native.hardware.gpus.map(g => <p className="small" key={g.index}>{tr(g.name)} · {tr(g.vram_gb)}{tr(" GB")}</p>) : null)}</section></aside>
   </div>
  </Screen>;

@@ -1388,6 +1388,10 @@ class Strata:
         tag = path.stem[len("strata-"):]
         missing = [p for p in [cfg.get("exe"), *[x for x in a if isinstance(x, str) and x.lower().endswith((".gguf", ".strata"))]]
                    if not p or not (self.engine_here(p, cfg) if str(p).startswith("component:") else Path(p).exists())]
+        if cfg.get("arch") == "minimax-m2":
+            root = Path(cfg.get("tokenizer") or ".")
+            required = [val("--model"), val("--cache-order"), root / "model.json", root / "tokenizer.json", root / "chat_template.jinja"]
+            missing += [str(f) for f in required if not f or not Path(f).is_file()]
         # a model in parts is whole only with every part.  Not the file of --ple-gguf: Qwen4-35B-A3B's UD-IQ4_XS and UD-IQ3_XXS installs name Unsloth's shared PLE table
         # (...-UD-Q4_K_XL-00002-of-00002.gguf) there, and its "part 1" belongs to the Q4_K_XL quant that may never be installed
         ple_files = {a[i + 1] for i, x in enumerate(a[:-1]) if x == "--ple-gguf"}
@@ -1402,7 +1406,7 @@ class Strata:
         plan = self.removal_plan(path)
         return {"model": tag, "config": path.name, "model_name": cfg.get("model_name"),
                 "context": (lambda c: int(c) if str(c or "").isdigit() else None)(val("--max-context") or self.context_arg(cfg, val)),
-                "kv": val("--kv") or (cfg.get("kv") if cfg.get("arch") == "hy4-flash" else None), "images": ("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict)
+                "kv": val("--kv") or ("int8" if cfg.get("arch") == "minimax-m2" and "--kv8" in a else cfg.get("kv") if cfg.get("arch") == "hy4-flash" else None), "images": ("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict)
                 else ("gpu" if hy4_flash_shard else "on" if val("--vision") else "off"),
                 "port": cfg.get("port", self.default_port()), "host": cfg.get("host", "127.0.0.1"),
                 "gpu": cfg.get("gpu"), "gpu_roles": cfg.get("gpu_roles"), "api_key_set": bool(cfg.get("api_key")),
@@ -1453,6 +1457,9 @@ class Strata:
     def custom_fields(cfg: dict) -> dict:
         """A custom build's row says so (custom, display_name, base_family, base_model, custom_bytes, display_family, badge); an official model's row has none of these keys."""
         try:
+            if cfg.get("arch") == "minimax-m2":
+                from strata_control import minimax_install
+                return minimax_install.summary(cfg)
             from strata_control import custom_models
             return custom_models.summary_fields(cfg)
         except Exception:                               # noqa: BLE001 - an older strata_control without the module: no custom rows
@@ -3121,13 +3128,13 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
                         "it (it resumes later). Defaults: the recommended model and context for this PC, pictures on where the model can read them. "
                         "After it finishes, start the model with strata_start.",
          "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
-             "family": {"type": "string", "enum": list(families),
+             "family": {"type": "string", "enum": [*families, "minimax-m2"],
                         "description": "qwen = Qwen3.8-Flash-Next (the original), swift = Swift 1.5 (thinks "
                                        "shorter), coder = the Coder (half the experts, ~32 GB RAM, for code), "
                                        "unsloth = Unsloth's 1- to 8-bit files (UD-IQ4_XS, UD-Q4_K_XL, UD-Q5_K_XL, "
                                        "UD-Q6_K_XL, Q8_0): every expert in RAM where they fit, else part of them read "
                                        "from the SSD"},
-             "model": {"type": "string", "enum": list(models),
+             "model": {"type": "string", "enum": [*models, "m2.7"],
                        "description": "the size (quantization): see strata_models"},
              "context": {"type": "integer", "minimum": 1024, "maximum": 2097152, "examples": contexts,
                          "description": "context length in tokens (more needs more VRAM). Any whole number works, "
@@ -3484,6 +3491,15 @@ class Tools:
                         "next": "strata_start" if job.get("exit_code") == 0 else
                                 "fix the problem above and call strata_install again with confirm=true (finished "
                                 "steps are skipped)"}
+            if family == "minimax-m2":
+                if str(s.src) not in sys.path:
+                    sys.path.insert(0, str(s.src))
+                from strata_control import minimax_install
+                try:
+                    return minimax_install.register(s, gguf_dir, confirm=confirm, context=context, kv=kv,
+                                                    gpu=gpu, gpus=gpus, port=port)
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    raise ToolError(f"Cannot use this MiniMax bundle: {exc}") from exc
             plan, args = self.install_plan(family, model, context, vision, kv, gpu, gpus, backend, low_ram, port,
                                            data_dir, gguf_dir, drafter, mtp, custom_label, tier, ple, effort, loop, gguf_files, prepared_beside)
             tracked = s.tracked_server()

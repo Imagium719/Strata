@@ -7394,6 +7394,12 @@ textarea {
 .native-choice__label { font-size: var(--st-fs-xs); font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--st-ink-muted); }
 .native-choice__tools { margin-left: auto; display: inline-flex; gap: 8px; align-items: center; }
 .native-choice__row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 14px; margin-top: 14px; align-items: start; }
+.minimax-options { min-inline-size: 0; margin: 0; padding: 0; border: 0; }
+.minimax-options legend { padding: 0; font-weight: 600; }
+.minimax-options .native-choice__row { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(132px, 100%), 1fr)); }
+.minimax-options .input-field { min-width: 0; }
+.minimax-options summary { cursor: pointer; font-weight: 600; }
+.minimax-options details[open] summary { margin-block-end: 12px; }
 .native-choice__col { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .native-choice__col .native-resource-choice { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .native-choice__col .native-resource-choice button { min-height: 42px; padding: 6px 10px; }
