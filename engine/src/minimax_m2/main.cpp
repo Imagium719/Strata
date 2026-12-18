@@ -133,6 +133,8 @@ struct Card {
     Residency banks[BatchMoe::MaxGroups];
     BatchMoe moe;
     DecodeGraph graph;
+    StageSchedule schedule;
+    std::unique_ptr<CpuExperts> prompt_cpu;
     Counters stats;
     std::vector<int> selected;
     std::vector<float> gates;
@@ -151,7 +153,7 @@ struct Card {
     int *positions, *ids, *indices, *tokens, *groups;
     unsigned long long* pointers;
     unsigned long long host_pointers[Top];
-    void init(int id, int count, size_t biggest, int capacity, int stride, bool output, bool mixed,
+    void init(int id, int count, size_t biggest, int capacity, int stride, bool output,
               bool kv8, bool fast_experts) {
         GPU(cudaSetDevice(id));
         cudaDeviceProp prop{};
@@ -188,7 +190,7 @@ struct Card {
         GPU(cudaMemcpy(groups, idx + Top, sizeof(int), cudaMemcpyHostToDevice));
         GPU(cudaMemset(tokens, 0, Top * sizeof(int)));
         staging = allocate<Byte>(Top * biggest);
-        if (capacity > 1 || mixed) moe.init(capacity, staging, biggest, fast_experts);
+        moe.init(capacity, staging, biggest, fast_experts);
         GPU(cudaStreamSynchronize(nullptr));
         fixed += size_t(count) * kv_words(stride, kv8) * sizeof(half);
     }
@@ -214,7 +216,11 @@ struct StudyRequest {
 struct Model {
     int stride = Context;
     size_t vram_cap = 0;
-    int cpu_workers = 0, cpu_percent = 0;
+    int cpu_workers = 0, cpu_percent = 0, cpu_prefill = 0;
+    bool auto_workers = false, auto_cpu = false;
+    double pcie_fraction = -1;
+    PromptSchedule pipeline;
+    bool auto_pipe = false;
     size_t cpu_limit = 0;
     std::unique_ptr<CpuExperts> cpu_experts;
     bool decode_graph = false, resident_graph = false;
@@ -257,6 +263,25 @@ struct Model {
         return out;
     }
 };
+
+// Reuse the loader's pinned input and existing cold-expert staging slots.
+// Four warm bursts per card, like generate.cpp's probe_pcie_h2d_gbps.
+double probe_link(Card& c, const Byte* source, size_t bytes) {
+    auto burst = [&] {
+        for (int i = 0; i < 4; ++i)
+            GPU(cudaMemcpyAsync(c.staging, source, bytes, cudaMemcpyHostToDevice, c.stream));
+        GPU(cudaStreamSynchronize(c.stream));
+    };
+    burst();
+    double best = 0;
+    for (int i = 0; i < 4; ++i) {
+        auto t = Clock::now();
+        burst();
+        const auto seconds = std::chrono::duration<double>(Clock::now() - t).count();
+        if (seconds > 0) best = std::max(best, 4 * bytes / (seconds * 1e9));
+    }
+    return best;
+}
 
 void Model::load(const std::string& path, bool plan) {
     auto file = strata::GgufModel::open(path);
@@ -441,7 +466,7 @@ void Model::load(const std::string& path, bool plan) {
     for (int d = 0; d < n_cards; d++) {
         Card& c = cards[d];
         c.init(d, balance_layers ? 0 : cuts[d + 1] - cuts[d], biggest, capacity, stride, d + 1 == n_cards,
-               mixed, kv8, fast_experts);
+               kv8, fast_experts);
         if (decode_graph)
             c.graph.init({c.ids, c.indices, c.tokens, c.norm, c.weights, c.parts, c.tmp, c.staging, c.quant,
                           c.scratch, biggest});
@@ -670,6 +695,23 @@ void Model::load(const std::string& path, bool plan) {
     }
     while (!reads.empty())
         consume();
+    for (int d = 0; d < n_cards; ++d) {
+        auto& c = cards[d];
+        if (c.host_bytes) {
+            auto& policy = c.schedule;
+            if (auto_cpu || auto_pipe) {
+                GPU(cudaSetDevice(d));
+                policy.link_gbps = probe_link(c, buffers, std::min(ReadSize, Top * biggest));
+            }
+            if (auto_cpu) policy.start(policy.link_gbps, n_cards);
+            else if (pcie_fraction >= 0) policy.cpu_percent = int(std::lround(100 * (1 - pcie_fraction)));
+            else if (cpu_workers) policy.cpu_percent = cpu_percent ? cpu_percent : 100;
+            if (auto_cpu || auto_pipe || cpu_workers)
+                std::cerr << "schedule gpu=" << d << " link_gbps=" << policy.link_gbps
+                          << " cpu_pct=" << policy.cpu_percent << " tuning=" << policy.tuning << "\n";
+        }
+        if (auto_pipe) pipeline.include(c.host_bytes, c.schedule.link_gbps, cuts[d+1]-cuts[d], Layers);
+    }
     GPU(cudaFreeHost(buffers));
     // Dense router and top-k kernels still use 256 lanes. Padded rows have no
     // expert storage and can never be selected, including after a mask reset.
@@ -719,6 +761,12 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
     bool graph = decode_graph && !prompt && rows == 1 && !req && !window && !routes;
     const int short_limit = short_decode_limit(kv8, split_decode);
     const bool tiled = pos >= short_limit;
+    CpuExperts* cpu = nullptr;
+    if (c.schedule.cpu_percent && !req && !window) {
+        if (prompt) cpu = c.prompt_cpu.get();
+        else if (rows == 1) cpu = cpu_experts.get();
+        if (cpu) cpu->set_percent(c.schedule.cpu_percent);
+    }
     for (int i = first; i < last; i++) {
         Layer& l = layers[i];
         auto project = [&] {
@@ -763,14 +811,13 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
             c.graph.run_resident(i, tiled, l.ranges, s, project, [&] { residual(c.x, c.tmp, s, 1); });
             continue;
         }
-        auto* cpu = !prompt && rows == 1 ? cpu_experts.get() : nullptr;
         int* selected = c.selected.data();
         BatchMoe::Stats stats;
         if (graph) {
             stats = c.graph.run(i, tiled, l.ranges, selected, s, cpu, project);
         } else {
             project();
-            if (cpu) cpu->stage_input(c.norm, s);
+            if (cpu) cpu->stage_input(c.norm, s, rows);
             GPU(cudaMemcpyAsync(selected, c.ids, rows * Top * sizeof(int), cudaMemcpyDeviceToHost, s));
             if (routes || (req && req->wants_routes()))
                 GPU(cudaMemcpyAsync(c.gates.data(), c.weights, rows * Top * sizeof(float), cudaMemcpyDeviceToHost, s));
@@ -842,6 +889,13 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
 #endif
         residual(c.x, c.tmp, s, rows);
     }
+    if (cpu) {
+        auto reading = cpu->take_sample();
+        if (!prompt && c.schedule.refine(reading))
+            std::cerr << "schedule gpu=" << d << " link_gbps=" << c.schedule.link_gbps
+                      << " pool_gbps=" << c.schedule.pool_gbps << " cpu_pct=" << c.schedule.cpu_percent
+                      << " update=" << c.schedule.updates << "\n";
+    }
     if (last != Layers)
         GPU(cudaMemcpyAsync(bridge, c.x, bytes, cudaMemcpyDeviceToHost, s));
     else if (req && req->score_start >= 0) {
@@ -867,6 +921,10 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
 // the preceding chunk has left it. Only the final row needs vocabulary logits.
 void Model::forward(const int* ids, int length, int start, int batch, std::vector<float>* scores, bool prompt,
                     StudyRequest* req, const std::function<void(int)>& progress) {
+    if (pipeline.cost && prompt && !req && n_cards > 1) {
+        batch = pipeline.batch(length, batch, n_cards);
+        std::cerr << "pipeline prompt=" << length << " chunk=" << batch << " ratio=" << pipeline.cost << "\n";
+    }
     std::vector<float> bridge(size_t(length) * Hidden);
     if (length > stride) {
         // Only an isolated, complete prefill may discard finished layers' KV. The
@@ -1064,7 +1122,7 @@ int main(int argc, char** argv) try {
     // This affects only this standalone process. Honor an external override.
     require(setenv("STRATA_KQ_SPLIT", "1", 0) == 0, "cannot select K-quant kernels");
     require(argc >= 3, "usage: strata-minimax-m2 --serve --model MODEL | MODEL --plan | --study [--kv-pool N] [--study-lanes N] [--capture-context N] [--capture-pipeline] | --chat [--context N] | N_NEW [--batch 1..1024] "
-                       "[--cpu-experts WORKERS] [--cpu-expert-kib MAX] [--cpu-expert-pct PERCENT] [--adaptive] [--rp-cache] [--vram-mib N] [--balance-layers] [--kv8] [--cache-order FILE] [--compare] "
+                       "[--cpu-experts WORKERS|auto] [--pcie-frac FRAC|auto] [--cpu-prefill 1..8] [--prefill-pipe auto|RATIO] [--cpu-expert-kib MAX] [--cpu-expert-pct PERCENT] [--adaptive] [--rp-cache] [--vram-mib N] [--balance-layers] [--kv8] [--cache-order FILE] [--compare] "
                        "[--fast-projections] [--fast-attention] [--fast-experts] [--split-decode] [--decode-graph] [--route-stats NEW.csv] "
 #ifdef MM2_EXPERT_OFFSETS
                        "[--expert-offsets FILE] "
@@ -1091,7 +1149,24 @@ int main(int argc, char** argv) try {
             return argv[++i];
         };
         if (arg == "--cpu-experts") {
-            model.cpu_workers = number(value(), 1, 256);
+            const std::string workers = value();
+            model.auto_workers = workers == "auto";
+            if (!model.auto_workers) model.cpu_workers = number(workers, 1, 256);
+        } else if (arg == "--pcie-frac") {
+            const std::string share = value();
+            model.auto_cpu = share == "auto";
+            if (!model.auto_cpu) {
+                size_t end = 0;
+                model.pcie_fraction = std::stod(share, &end);
+                require(end == share.size() && model.pcie_fraction >= 0 && model.pcie_fraction <= 1,
+                        "--pcie-frac expects auto or a number in 0..1");
+            }
+        } else if (arg == "--cpu-prefill") {
+            model.cpu_prefill = number(value(), 1, Top);
+        } else if (arg == "--prefill-pipe") {
+            auto ratio = std::string(value());
+            model.auto_pipe = ratio == "auto";
+            if (!model.auto_pipe) model.pipeline.cost = number(ratio, 1, 1048576);
         } else if (arg == "--cpu-expert-pct") {
             model.cpu_percent = number(value(), 1, 100);
         } else if (arg == "--cpu-expert-kib") {
@@ -1163,6 +1238,15 @@ int main(int argc, char** argv) try {
 #endif
     require(!model.decode_graph || chat || plan, "--decode-graph requires chat, serve or plan");
     if (model.decode_graph) std::cerr << "CUDA graphs for single-token decode and resident experts\n";
+    if (model.auto_workers) {
+        auto cores = strata::kernels::cpu::physical_cores(true);
+        model.cpu_workers = std::clamp(int(cores.size()), 1, 256);
+        if (!model.cpu_percent && model.pcie_fraction < 0) model.auto_cpu = true;
+    }
+    require(!model.cpu_percent || (!model.auto_cpu && model.pcie_fraction < 0),
+            "choose only one of --pcie-frac and --cpu-expert-pct");
+    require(model.cpu_workers || (!model.auto_cpu && model.pcie_fraction < 0 && !model.cpu_prefill),
+            "--pcie-frac and --cpu-prefill require --cpu-experts");
     require(!model.cpu_percent || model.cpu_workers, "--cpu-expert-pct requires --cpu-experts");
     require(!model.cpu_limit || model.cpu_workers, "--cpu-expert-kib requires --cpu-experts");
     require(!model.cpu_workers || chat || plan, "--cpu-experts requires chat, serve or plan");
@@ -1204,14 +1288,19 @@ int main(int argc, char** argv) try {
     }
     model.load(argv[serve ? 3 : 1], plan);
     if (plan) return 0;
-    if (model.cpu_workers) {
+    if (model.cpu_workers && std::any_of(model.cards, model.cards+model.n_cards,
+            [](const Card& c) { return c.schedule.cpu_percent > 0; })) {
         model.cpu_experts = std::make_unique<CpuExperts>(model.cpu_workers,
             model.cpu_limit ? model.cpu_limit : std::numeric_limits<size_t>::max(),
             model.cpu_percent ? model.cpu_percent : 100);
         for (const auto& layer : model.layers)
             for (const auto& group : layer.groups) model.cpu_experts->prepare(group.layout);
+        if (model.cpu_prefill)
+            for (auto& c : model.cards)
+                if (c.schedule.cpu_percent)
+                    c.prompt_cpu = std::make_unique<CpuExperts>(*model.cpu_experts, model.capacity, model.cpu_prefill);
         std::cerr << "CPU decode workers=" << model.cpu_workers << " max_expert_bytes="
-                  << model.cpu_limit << " max_percent=" << model.cpu_experts->percent() << "\n";
+                  << model.cpu_limit << " prefill_limit=" << model.cpu_prefill << "\n";
     }
     std::cerr << "GGUF files closed. Starting inference.\n";
     if (chat) {

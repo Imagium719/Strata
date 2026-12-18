@@ -258,6 +258,33 @@ void mixed(int gu, int down, int width, bool mma = false) {
         K::native_expert_set_mode(-1, 0);
         if (!std::all_of(ref.begin(), ref.end(), [](float v) { return std::isfinite(v); })) std::exit(7);
 #ifdef STRATA_NATIVE_EXPERTS
+        if (rows == 17 && gu == 16 && down == 16 && width == 256 && !mma) {
+            CpuExperts owner(3, high.bytes);
+            owner.prepare(low);
+            owner.prepare(high);
+            CpuExperts prompt(owner, Rows, Top);
+            BatchMoe::Locations empty{};
+            const BatchMoe::Range ranges[] = {{low, empty, host[0], N}, {high, empty, host[1], N}};
+            for (int pct : {70, 100}) {
+                prompt.set_percent(pct);
+                prompt.stage_input(x, stream, rows);
+                check(cudaStreamSynchronize(stream));
+                auto stats = batched.run_groups(ranges, x, ids.data(), w, out, rows, stream, &prompt);
+                check(cudaStreamSynchronize(stream));
+                check(cudaMemcpy(got.data(), out, got.size()*sizeof(float), cudaMemcpyDeviceToHost));
+                const auto rate = prompt.take_sample();
+                if (!stats.cpu || !stats.uploads || stats.misses != size_t(rows) * Top ||
+                    stats.uploads + rate.jobs != 2*N || stats.bytes + rate.bytes != N*(low.bytes+high.bytes) ||
+                    rate.seconds <= 0 || prompt.take_sample().bytes) std::exit(13);
+                double err = 0, base = 0;
+                for (size_t k = 0; k < got.size(); ++k) {
+                    err += std::pow(got[k] - ref[k], 2);
+                    base += std::pow(ref[k], 2);
+                }
+                std::printf("CPU prefill %zu rows, %d distinct experts, RMS %.6f\n", stats.cpu, rate.jobs, std::sqrt(err/base));
+                if (!(std::sqrt(err/base) < 0.05)) std::exit(14);
+            }
+        }
         // Mix hits, PCIe uploads, and CPU results in shuffled router slots.
         // Exercise the all-CPU case too, with no GPU expert entries.
         if (rows == 1 && gu == 16 && down == 16 && width == 256 && !mma) {

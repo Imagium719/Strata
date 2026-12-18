@@ -61,6 +61,17 @@ class MiniMax(unittest.TestCase):
                 launcher.config(a)
             a.cpu_expert_pct = 45
             self.assertEqual(server.engine_args(launcher.config(a))[-2:], ["--cpu-expert-pct", "45"])
+            a.pcie_frac = "auto"
+            with self.assertRaises(ValueError):
+                launcher.config(a)
+            opts = ["--cpu-experts", "auto", "--pcie-frac", "auto", "--cpu-prefill", "3", "--prefill-pipe", "auto"]
+            a = parser.parse_args(["minimax-m2", "--model-path", folder, *opts])
+            self.assertEqual(server.engine_args(launcher.config(a))[-len(opts):], opts)
+            for invalid in ("-0.1", "1.7", "nan"):
+                a.pcie_frac = invalid
+                with self.assertRaises(ValueError):
+                    launcher.config(a)
+            a.pcie_frac = "0.44"
             a.gpu = "2,2"
             with self.assertRaises(ValueError):
                 launcher.config(a)

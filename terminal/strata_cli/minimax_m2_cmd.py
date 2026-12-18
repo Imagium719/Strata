@@ -6,6 +6,10 @@ import sys
 import tempfile
 
 
+def _workers(value):
+    return value if value == "auto" else int(value)
+
+
 def add_parser(sp):
     p = sp.add_parser("minimax-m2", help="plan or serve a local MiniMax M2.7 RP bundle (Linux CUDA)")
     p.add_argument("--model-path", type=Path, required=True, help="directory containing model.json and the .m2rp file")
@@ -18,8 +22,13 @@ def add_parser(sp):
                    help="use CUDA graphs to run resident experts while the CPU handles misses")
     p.add_argument("--fixed-expert-cache", action="store_true",
                    help="keep the initial expert placement for comparisons across requests")
-    p.add_argument("--cpu-experts", type=int, metavar="WORKERS",
+    p.add_argument("--cpu-experts", type=_workers, metavar="WORKERS|auto",
                    help="use Strata CPU workers for decode misses (off by default)")
+    p.add_argument("--pcie-frac", help="share of missed bytes for PCIe, 0..1 or auto per GPU")
+    p.add_argument("--cpu-prefill", type=int, metavar="ROWS",
+                   help="allow CPU experts with at most 1..8 prompt tokens per chunk")
+    p.add_argument("--prefill-pipe", type=_workers, metavar="auto|COST",
+                   help="choose a pipeline chunk from measured links, or specify cost in tokens")
     p.add_argument("--cpu-expert-pct", type=int, metavar="PERCENT",
                    help="cap CPU work at this percentage of missing expert bytes per layer (1..100)")
     p.add_argument("--cpu-expert-kib", type=int, metavar="MAX",
@@ -64,7 +73,7 @@ def config(a):
     if a.decode_graph:
         args.append("--decode-graph")
     if a.cpu_experts is not None:
-        if not 1 <= a.cpu_experts <= 256:
+        if a.cpu_experts != "auto" and not 1 <= a.cpu_experts <= 256:
             raise ValueError("--cpu-experts expects 1..256 workers")
         args.extend(["--cpu-experts", str(a.cpu_experts)])
     if a.cpu_expert_kib is not None:
@@ -75,6 +84,20 @@ def config(a):
         if a.cpu_experts is None or not 1 <= a.cpu_expert_pct <= 100:
             raise ValueError("--cpu-expert-pct requires --cpu-experts and a limit of 1..100")
         args.extend(["--cpu-expert-pct", str(a.cpu_expert_pct)])
+    if a.pcie_frac is not None:
+        if a.cpu_experts is None or a.cpu_expert_pct is not None:
+            raise ValueError("--pcie-frac needs --cpu-experts and conflicts with --cpu-expert-pct")
+        if a.pcie_frac != "auto" and not 0 <= float(a.pcie_frac) <= 1:
+            raise ValueError("--pcie-frac expects auto or 0..1")
+        args.extend(["--pcie-frac", str(a.pcie_frac)])
+    if a.cpu_prefill is not None:
+        if a.cpu_experts is None or not 1 <= a.cpu_prefill <= 8:
+            raise ValueError("--cpu-prefill requires --cpu-experts and a limit of 1..8 rows")
+        args.extend(["--cpu-prefill", str(a.cpu_prefill)])
+    if a.prefill_pipe is not None:
+        if a.prefill_pipe != "auto" and not 1 <= a.prefill_pipe <= 1048576:
+            raise ValueError("--prefill-pipe expects auto or 1..1048576")
+        args.extend(["--prefill-pipe", str(a.prefill_pipe)])
     if a.vram_mib is not None:
         args.extend(["--vram-mib", str(a.vram_mib)])
     return {**({"log": str(a.log.resolve())} if a.log else {}),

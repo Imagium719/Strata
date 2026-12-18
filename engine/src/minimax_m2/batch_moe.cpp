@@ -98,7 +98,7 @@ BatchMoe::Stats BatchMoe::run_split(const Range& low, const Range& high, const f
 
 BatchMoe::Stats BatchMoe::run_groups(std::span<const Range> ranges, const float* x, const int* ids,
                                      const float* weights, float* output, int rows, cudaStream_t stream, CpuExperts* cpu) {
-    if (cpu && rows != 1) throw std::invalid_argument("CPU experts require a single decode row");
+    if (cpu && rows != 1 && !cpu->prompt_limit()) throw std::invalid_argument("CPU prefill not enabled");
     if (!weights || !output || !x || !stream || !ids || rows < 1 || rows > capacity_)
         throw std::invalid_argument("batch MoE: invalid arguments");
     if (ranges.empty() || ranges.size() > MaxGroups) throw std::invalid_argument("batch MoE: bad group count");
@@ -124,15 +124,18 @@ BatchMoe::Stats BatchMoe::run_groups(std::span<const Range> ranges, const float*
     // Limit CPU bytes per layer. A single miss stays on the GPU when the
     // share is below 100%. Multiple misses can overlap compute and upload.
     size_t cpu_left = size_t(-1);
-    if (cpu && cpu->percent() < 100) {
+    // For prefill, charge each distinct weight once. A frequently used
+    // expert stays on the GPU even if it fits the CPU byte allowance.
+    int ranks[Experts][Top];
+    if (cpu) {
         size_t total = 0;
         for (int g = 0; g < N; ++g)
-            for (int i = 0; i < Top; ++i) {
-                const int id = ids[i] - offsets[g];
-                if (id >= 0 && id < ranges[g].count && !ranges[g].device[id])
-                    total += ranges[g].layout.bytes;
-            }
+            for (int id = 0; id < ranges[g].count; ++id)
+                if (!ranges[g].device[id] && count[id+offsets[g]]) total += ranges[g].layout.bytes;
         cpu_left = total * cpu->percent() / 100;
+        int seen[Experts]{};
+        for (int i = 0; i < rows * Top; ++i)
+            if (count[ids[i]] <= Top) ranks[ids[i]][seen[ids[i]]++] = i;
     }
     Stats stats;
     for (int g = 0; g < N; ++g) {
@@ -148,11 +151,11 @@ BatchMoe::Stats BatchMoe::run_groups(std::span<const Range> ranges, const float*
             } else {
                 if (!host[id]) throw std::runtime_error("batch MoE: missing expert blob");
                 stats.misses += count[global];
-                if (cpu && layout.bytes <= cpu_left && count[global] == 1 &&
-                    cpu->accept(layout, host[id], std::find(ids, ids+Top, global)-ids)) {
+                if (cpu && layout.bytes <= cpu_left && count[global] <= std::max(1, cpu->prompt_limit()) &&
+                    cpu->accept_group(layout, host[id], {ranks[global], size_t(count[global])})) {
                     cpu_left -= layout.bytes;
                     cursor[global] = -1;
-                    ++stats.cpu;
+                    stats.cpu += count[global];
                     continue;
                 }
                 stats.bytes += layout.bytes;

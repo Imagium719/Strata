@@ -144,6 +144,7 @@ void chat_loop(Model& model, bool serve) {
                   << " prompt_misses=" << prompt_stats.misses << " prompt_bytes=" << prompt_stats.bytes
                   << " prompt_swaps=" << prompt_stats.exchange << " decode_misses=" << stats.misses
                   << " decode_bytes=" << stats.bytes << " decode_swaps=" << stats.exchange;
+        if (prompt_stats.cpu) std::cerr << " prompt_cpu=" << prompt_stats.cpu;
         if (stats.cpu) std::cerr << " decode_cpu=" << stats.cpu << " decode_cpu_result_bytes="
                                  << stats.cpu*Hidden*sizeof(float);
         std::cerr << std::endl;

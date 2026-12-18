@@ -2,7 +2,7 @@
 // native dots and Q8_1 quantizer, with one token and a different layout per
 // router rank. No expert repacking or zero padding is needed.
 #include "mixed_decode.hpp"
-#include "ops.hpp"
+#include "shape.hpp"
 
 namespace strata::kernels {
 namespace {

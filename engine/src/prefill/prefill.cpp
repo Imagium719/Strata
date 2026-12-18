@@ -2,6 +2,7 @@
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/prefill.hpp"
+#include "strata/prefill/pipeline_chunk.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "strata/core/env_flag.hpp"
 #include "strata/prefill/lm_walk_rule.hpp"
@@ -4114,7 +4115,7 @@ int64_t Prefill::pipe_key(double value) { return !(value > 0.0) ? -1 : value <= 
 // other way in another (the same chunks as the double version for every whole r: an exact 97% is not better).
 int64_t Prefill::pipeline_chunk(int64_t n, int64_t cap, int stages, double ratio) {
     if (stages < 2 || n <= 0 || cap <= 0) return cap;
-    const int64_t r = ratio_tokens(ratio), S1 = stages - 1;
+    const int64_t r = ratio_tokens(ratio);
     if (r == 0) {
         // `--prefill-pipe 1`: STRATA_PREFILL_EQUAL's rule (#693, generate.cpp equal_chunk) - today's chunk count, evened
         // out on the 256-token grid, only when today's last chunk streams every expert anyway (stream_all_min tokens or
@@ -4125,23 +4126,7 @@ int64_t Prefill::pipeline_chunk(int64_t n, int64_t cap, int stages, double ratio
         const int64_t per = (n + k - 1) / k;
         return std::min(cap, ((per + 255) / 256) * 256);
     }
-    auto cost = [&](int64_t c) {   // chunks of c tokens, the last the rest
-        const int64_t k = (n + c - 1) / c;
-        return k * r + n + S1 * (r + std::min(c, n));
-    };
-    const int64_t today = std::min(n, cap);
-    const int64_t today_cost = cost(today);
-    const int64_t k_min = (n + cap - 1) / cap;
-    const int64_t lo = pipe_floor();
-    const int64_t k_max = ratio > 0.0 ? std::max<int64_t>(k_min, std::min<int64_t>(64, (n + lo - 1) / lo)) : k_min;
-    int64_t best = today;
-    int64_t best_cost = today_cost;
-    for (int64_t k = k_min; k <= k_max; ++k) {
-        const int64_t c = std::min(cap, std::max<int64_t>(lo, (((n + k - 1) / k + 255) / 256) * 256));
-        const int64_t v = cost(c);
-        if (v < best_cost) { best_cost = v; best = c; }
-    }
-    return (best < today && 100 * best_cost < 97 * today_cost) ? best : cap;
+    return pipeline_chunk_for_cost(n, cap, stages, r, pipe_floor());
 }
 int Prefill::stage_count() const {
     int stages = 1;

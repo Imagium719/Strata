@@ -15,7 +15,7 @@ struct BatchMoe {
         size_t misses = 0;  // token/expert pairs that use host weights
         size_t uploads = 0; // distinct host experts
         size_t bytes = 0;
-        size_t cpu = 0; // decode misses evaluated in host memory
+        size_t cpu = 0; // token/expert misses evaluated in host memory
     };
 
     BatchMoe() = default;

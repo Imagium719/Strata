@@ -1,0 +1,35 @@
+#include "schedule.hpp"
+#include <cassert>
+
+using namespace mm2;
+
+int main() {
+    for (auto key : {"STRATA_PCIE_FAST_LINK", "STRATA_PCIE_SHARE_MAX", "STRATA_PCIE_K_RULE", "STRATA_PCIE_AUTO_SPLIT"})
+        unsetenv(key);
+    StageSchedule a, b;
+    a.start(10, 2);
+    b.start(20, 2);
+    assert(a.cpu_percent > b.cpu_percent && b.cpu_percent == 45);
+    for (int step = 0; step < 108; ++step) {
+        const bool change = a.refine({step % 2 ? 90000000u : 30000000u, 30, .005});
+        assert(change == (step == 11 || step == 59 || step == 107));
+    }
+    assert(a.updates == 3 && !a.tuning && std::abs(a.pool_gbps - 12) < 1.e-6);
+    assert(a.cpu_percent == 100 - std::lround(100 * strata::pcie_share_for(10, 12, .95, true)));
+    for (int i = 0; i < 2000; ++i) assert(!b.refine({}));
+    assert(!b.tuning && b.updates == 0);
+    setenv("STRATA_PCIE_FAST_LINK", "1", 1);
+    StageSchedule fast;
+    fast.start(22, 1);
+    assert(fast.cpu_percent == 0 && !fast.tuning);
+    PromptSchedule resident, partial;
+    resident.include(0, 0, 16, 62);
+    partial.include(10ull << 30, 10, 31, 62);
+    assert(resident.batch(1024, 1024, 4) == 512);
+    assert(partial.batch(1024, 1024, 2) == 1024);
+    assert(resident.batch(4096, 1024, 1) == 1024);
+    for (int n = 1; n <= 65536; n += 7) {
+        int chunk = partial.batch(n, 768, 2);
+        assert(chunk > 0 && chunk <= 768);
+    }
+}
