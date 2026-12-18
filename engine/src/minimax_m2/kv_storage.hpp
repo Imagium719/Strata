@@ -30,6 +30,14 @@ struct KvStorage {
     int card = 0;
     cudaStream_t stream = nullptr;
 
+    KvStorage slot(int id, int stride, Kv mode) const {
+        KvStorage out = *this;
+        const auto start = size_t(id) * kv_words(stride, mode);
+        out.device += start;
+        if (host) out.host += start;
+        return out;
+    }
+
     void fetch(Kv mode, int stride, int base, int history) const {
         if (host && history)
             copy_kv_rows(mode, device, stride, base, host, stride, base, history, cudaMemcpyHostToDevice, stream);

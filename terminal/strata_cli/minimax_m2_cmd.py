@@ -24,6 +24,7 @@ def add_parser(sp):
     p.add_argument("--vram-mib", type=int, help="optional per-card VRAM cap")
     p.add_argument("--decode-graph", action="store_true",
                    help="use CUDA graphs to run resident experts while the CPU handles misses")
+    p.add_argument("--parallel", type=int, default=1, help="independent conversations sharing batched decode (1..8)")
     p.add_argument("--suffix-draft", type=int, help="draft from an earlier suffix of at least N tokens (3..32)")
     p.add_argument("--lookup-max-t", type=int, default=8, help="verification window including the input (2..8)")
     p.add_argument("--fixed-expert-cache", action="store_true",
@@ -91,6 +92,10 @@ def config(a):
         args.extend(["--kv-resident", str(a.kv_resident)])
     if a.decode_graph:
         args.append("--decode-graph")
+    if not 1 <= a.parallel <= min(8, a.prefill_batch):
+        raise ValueError("--parallel expects 1..8 within --prefill-batch")
+    if a.parallel > 1:
+        args.extend(["--parallel", str(a.parallel)])
     if a.suffix_draft is not None:
         if not 3 <= a.suffix_draft <= 32 or not 2 <= a.lookup_max_t <= min(8, a.prefill_batch):
             raise ValueError("--suffix-draft expects 3..32, --lookup-max-t expects 2..8 within --prefill-batch")
@@ -132,6 +137,8 @@ def config(a):
         if value != default:
             args.extend(["--" + flag, str(value)])
     if a.slot_save_path:
+        if a.parallel != 1:
+            raise ValueError("--slot-save-path needs a single slot")
         args.append("--session-files")
     return {**({"slot_save_path": str(a.slot_save_path.resolve())} if a.slot_save_path else {}),
             **({"log": str(a.log.resolve())} if a.log else {}),

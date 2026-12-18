@@ -2,6 +2,7 @@
 #include "batch_moe.hpp"
 #include "cpu_experts.hpp"
 #include "decode_graph.hpp"
+#include "decode_rows.hpp"
 #include "strata/core/serve_input.hpp"
 #include "dense.hpp"
 #ifdef MM2_EXPERT_OFFSETS
@@ -225,6 +226,8 @@ struct StudyRequest {
 struct Model {
     int stride = Context;
     int suffix = 0, lookup_t = Lookup::MaxRows;
+    int parallel = 1, active_slot = 0;
+    int outputs() const { return std::max(parallel, suffix ? lookup_t : 1); }
     size_t vram_cap = 0;
     int cpu_workers = 0, cpu_percent = 0, cpu_prefill = 0;
     bool auto_workers = false, auto_cpu = false;
@@ -265,7 +268,9 @@ struct Model {
     bool fast_projections = false;
     void load(const std::string& path, bool plan);
     void stage(int d, const int* ids, int pos, int rows, float* bridge, std::vector<float>* scores, bool prompt,
-               StudyRequest* req = nullptr, int first = -1, int last = -1, int window = 0);
+               StudyRequest* req = nullptr, int first = -1, int last = -1, int window = 0,
+               const DecodeRows* group = nullptr);
+    void decode(const DecodeRows& group, std::vector<float>& scores);
     void forward(const int* ids, int length, int start, int batch, std::vector<float>* scores, bool prompt,
                  StudyRequest* req = nullptr, const std::function<void(int)>& progress = {});
     Counters take_stats() {
@@ -480,7 +485,7 @@ void Model::load(const std::string& path, bool plan) {
     std::vector<size_t> budgets(n_cards);
     for (int d = 0; d < n_cards; d++) {
         Card& c = cards[d];
-        c.init(d, biggest, capacity, stride, d + 1 == n_cards ? (suffix ? lookup_t : 1) : 0,
+        c.init(d, biggest, capacity, stride, d + 1 == n_cards ? outputs() : 0,
                mode, fast_experts);
         if (decode_graph)
             c.graph.init({c.ids, c.indices, c.tokens, c.norm, c.weights, c.parts, c.tmp, c.staging, c.quant,
@@ -514,8 +519,8 @@ void Model::load(const std::string& path, bool plan) {
         require(room > c.fixed + Reserve, "not enough GPU memory for dense tensors");
         budgets[d] = room - c.fixed - Reserve;
     }
-    const size_t kv_bytes = kv_words(stride, mode) * sizeof(half);
-    const size_t kv_estimate = kv_words(kv_resident ? std::min(stride, kv_resident) : stride, mode) * sizeof(half);
+    const size_t kv_bytes = parallel * kv_words(stride, mode) * sizeof(half);
+    const size_t kv_estimate = parallel * kv_words(kv_resident ? std::min(stride, kv_resident) : stride, mode) * sizeof(half);
     if (balance_layers) {
         for (auto& l : footprint) l.mandatory += kv_estimate;
         auto split = split_by_bytes(footprint, budgets);
@@ -616,7 +621,7 @@ void Model::load(const std::string& path, bool plan) {
         for (auto& [name, t] : dir)
             if (owner.at(name) == d && t.layer < 0) t.gpu = c.allocate<Byte>(t.bytes + t.pad);
         // A capture-only long prefill can reuse the same allocation across layer groups.
-        size_t layer_kv = kv_words(stride, mode);
+        size_t layer_kv = parallel * kv_words(stride, mode);
         int count = cuts[d + 1] - cuts[d];
         require(!capture_context || size_t(count) * stride >= size_t(capture_context),
                 "capture context exceeds the KV space on a card");
@@ -781,7 +786,7 @@ void Model::load(const std::string& path, bool plan) {
 }
 
 void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::vector<float>* scores, bool prompt,
-                  StudyRequest* req, int first, int last, int window) {
+                  StudyRequest* req, int first, int last, int window, const DecodeRows* group) {
     if (first < 0) {
         first = cuts[d];
         last = cuts[d + 1];
@@ -796,8 +801,9 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
     // Each position is repeated once per head. Q and K have different head counts.
     const int key_base = rows * (Q / Head);
     for (int t = 0; t < rows; t++) {
-        std::fill_n(c.pos_table.data() + t * (Q / Head), Q / Head, pos + t);
-        std::fill_n(c.pos_table.data() + key_base + t * (KV / Head), KV / Head, pos + t);
+        const int at = group ? group->position[t] : pos + t;
+        std::fill_n(c.pos_table.data() + t * (Q / Head), Q / Head, at);
+        std::fill_n(c.pos_table.data() + key_base + t * (KV / Head), KV / Head, at);
     }
     GPU(cudaMemcpyAsync(c.positions, c.pos_table.data(), rows * ((Q + KV) / Head) * sizeof(int), cudaMemcpyHostToDevice,
                         s));
@@ -808,7 +814,7 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
         GPU(cudaMemcpyAsync(c.x, bridge, bytes, cudaMemcpyHostToDevice, s));
 
     bool use_fast_projections = fast_projections;
-    bool graph = decode_graph && !prompt && rows == 1 && !req && !window && !routes;
+    bool graph = decode_graph && !group && active_slot == 0 && !prompt && rows == 1 && !req && !window && !routes;
     const int short_limit = short_decode_limit(mode, split_decode);
     const bool tiled = pos >= short_limit;
     CpuExperts* cpu = nullptr;
@@ -821,7 +827,8 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
         Layer& l = layers[i];
         // The graph captures the slot address, not the current sequence length.
         const int base = req ? req->base : 0;
-        l.kv.fetch(mode, stride, base, pos);
+        const auto plane = l.kv.slot(active_slot, stride, mode);
+        if (!group) plane.fetch(mode, stride, base, pos);
         auto project = [&] {
             auto rms = [&](float* in, const char* name, float* out, int width) {
                 K::native_qsa_rms_norm_weighted(in, l.f32(name), out, width, rows, 1e-6f, s);
@@ -840,8 +847,17 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
                 const char* value = std::getenv("STRATA_MM2_GQA");
                 return value && !std::strcmp(value, "1");
             }();
-            half* kv = window ? layers[cuts[d]].kv.device + size_t(i - first) * kv_words(window, mode) : l.kv.device;
-            if (graph)
+            half* kv = window ? layers[cuts[d]].kv.device + size_t(i - first) * kv_words(window, mode) : plane.device;
+            if (group) {
+                for (int t = 0; t < rows; ++t) {
+                    auto target = l.kv.slot(group->slot[t], stride, mode);
+                    int cursor = group->position[t];
+                    target.fetch(mode, stride, 0, cursor);
+                    attention(c.q + t*Q, c.k + t*KV, c.v + t*KV, target.device, cursor, c.att + t*Q, s,
+                              1, 0, stride, c.attention_scratch, {}, mode, false, split_decode, c.rotated_q);
+                    target.commit(mode, stride, cursor, 1);
+                }
+            } else if (graph)
                 decode_attention(c.q, c.k, c.v, kv, c.positions, c.att, s, stride, c.attention_scratch,
                                  mode, short_limit, tiled, c.rotated_q);
             else
@@ -862,7 +878,7 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
         // consume the router output on device without the host scheduling misses.
         if (graph && resident_graph && l.fully_resident && count_experts == Experts && trace.empty()) {
             c.graph.run_resident(i, tiled, l.ranges, s, project, [&] { residual(c.x, c.tmp, s, 1); });
-            l.kv.commit(mode, stride, base + pos, rows);
+            if (!group) plane.commit(mode, stride, base + pos, rows);
             continue;
         }
         int* selected = c.selected.data();
@@ -877,7 +893,7 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
                 GPU(cudaMemcpyAsync(c.gates.data(), c.weights, rows * Top * sizeof(float), cudaMemcpyDeviceToHost, s));
             GPU(cudaStreamSynchronize(s));
         }
-        l.kv.commit(mode, stride, base + pos, rows);
+        if (!group) plane.commit(mode, stride, base + pos, rows);
         if (count_experts < Experts)
             for (int k = 0; k < rows * Top; ++k)
                 require(selected[k] >= 0 && selected[k] < count_experts, "router selected padded row");
@@ -967,13 +983,30 @@ void Model::stage(int d, const int* ids, int pos, int rows, float* bridge, std::
     } else if (scores) {
         // A prompt needs just its last row. A verify window needs all rows.
         const int count = int(scores->size() / Vocab);
-        require(count >= 1 && count <= rows && count <= (suffix ? lookup_t : 1) &&
+        require(count >= 1 && count <= rows && count <= outputs() &&
                 scores->size() == size_t(count) * Vocab, "invalid output head batch");
         K::native_qsa_rms_norm_weighted(c.x + (rows - count) * Hidden, final_norm, c.norm, Hidden, count, 1e-6f, s);
         K::native_q6_k_f32(head, c.norm, c.quant, c.logits, Hidden, Vocab, count, s);
         GPU(cudaMemcpyAsync(scores->data(), c.logits, scores->size() * sizeof(float), cudaMemcpyDeviceToHost, s));
     }
     GPU(cudaStreamSynchronize(s));
+}
+
+void Model::decode(const DecodeRows& group, std::vector<float>& scores) {
+    const int n = group.size;
+    require(n > 0 && n <= parallel && n <= capacity, "invalid decode group");
+    for (int t = 0; t < n; ++t)
+        require(group.slot[t] >= 0 && group.slot[t] < parallel &&
+                group.position[t] >= 0 && group.position[t] < stride, "decode slot or cursor out of range");
+    scores.resize(size_t(n)*Vocab);
+    if (n == 1) {
+        active_slot = group.slot[0];
+        forward(group.token.data(), 1, group.position[0], 1, &scores, false);
+        return;
+    }
+    std::vector<float> bridge(size_t(n)*Hidden);
+    for (int d = 0; d < n_cards; ++d)
+        stage(d, group.token.data(), 0, n, bridge.data(), &scores, false, nullptr, -1, -1, 0, &group);
 }
 
 // Each stage owns its card and KV slice. A later chunk can use the stage once
@@ -1207,7 +1240,9 @@ int main(int argc, char** argv) try {
             require(i + 1 < argc, "missing value for " + arg);
             return argv[++i];
         };
-        if (arg == "--suffix-draft") {
+        if (arg == "--parallel") {
+            model.parallel = number(value(), 1, DecodeRows::MaxSlots);
+        } else if (arg == "--suffix-draft") {
             model.suffix = number(value(), 3, 32);
         } else if (arg == "--lookup-max-t") {
             model.lookup_t = number(value(), 2, Lookup::MaxRows);
@@ -1320,6 +1355,8 @@ int main(int argc, char** argv) try {
     const char* fixed = std::getenv("STRATA_MM2_RESIDENT_GRAPH");
     model.resident_graph = model.decode_graph && (!fixed || std::string_view(fixed) != "0");
 #endif
+    require(model.parallel == 1 || ((serve || plan) && !model.study && !model.capture_context &&
+                model.capacity >= model.parallel), "--parallel needs --serve and --prefill-batch at least the slot count");
     require(!model.suffix || ((serve || plan) && model.capacity >= model.lookup_t),
             "--suffix-draft needs --serve and --prefill-batch at least --lookup-max-t");
     require(!model.decode_graph || chat || plan, "--decode-graph requires chat, serve or plan");
@@ -1346,6 +1383,8 @@ int main(int argc, char** argv) try {
             "--capture-pipeline requires --capture-context covering the pool and a batch up to 256");
     // Keep all layers' KV live so every chunk can pass to the next card immediately.
     if (model.capture_pipeline) model.stride = model.capture_context;
+    require(!model.session_config.files || model.parallel == 1,
+            "session files require a single slot");
     require(!model.session_config.enabled() || serve || plan, "conversation cache requires --serve or --plan");
     require(!model.kv_resident || (!model.capture_context && !model.study_lanes), "streamed KV requires one active prefill");
     require(!(model.mode != Kv::F16 || model.fast_attention || model.fast_experts || model.split_decode) || !model.capture_context,
@@ -1353,7 +1392,7 @@ int main(int argc, char** argv) try {
     if (model.split_decode) std::cerr << "Split decode attention beyond " << short_decode_limit(model.mode, true) << " positions\n";
     if (model.fast_experts) std::cerr << "Tensor core experts for supported groups at 128 or more rows\n";
     if (model.fast_attention) std::cerr << "Tensor core attention for prompt chunks of 16 or more rows\n";
-    std::cerr << kv_name(model.mode) << " KV cache, " << double(Layers * kv_words(model.stride, model.mode) * sizeof(half)) / GiB
+    std::cerr << kv_name(model.mode) << " KV cache, " << double(model.parallel * Layers * kv_words(model.stride, model.mode) * sizeof(half)) / GiB
                   << " GiB across " << Layers << " layers\n";
     require(!model.capture_context || (!model.study_lanes && model.capture_context % 128 == 0 &&
             model.capture_context >= model.stride && model.stride > ShortContext),

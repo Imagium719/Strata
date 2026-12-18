@@ -1536,7 +1536,8 @@ class StrataEngine:
         """` pen_from=N` for a leg that continues a request (prompt + what it generated): where the reply began, Strata's penalty window start. The all-cards split engine
         (sFNX) and Hy4-Flash (`strata-hy4`) refuse the key (GEN: unknown/unsupported key pen_from): it is not sent."""
         if (getattr(self, "split_engine", False) or getattr(self, "hy4_engine", False) or getattr(self, "inkling_engine", False)
-                or getattr(self, "ling32_engine", False) or prompt_len <= orig_len):
+                or getattr(self, "ling32_engine", False) or getattr(self, "minimax_m2_engine", False) is True
+                or prompt_len <= orig_len):
             return ""
         return f" pen_from={orig_len - 1}"
 
@@ -2297,7 +2298,11 @@ class StrataEngine:
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
-        keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY},
+        without_hold = {k: v for k, v in (sampling or {}).items() if k != HOLD_KEY}
+        if getattr(self, "minimax_m2_engine", False) is True:
+            keys0 = minimax_m2_kind.sampling_keys(without_hold)
+        else:
+            keys0 = self.sampling_keys(without_hold,
                                    hy4=getattr(self, "hy4_engine", False),
                                    inkling=getattr(self, "inkling_engine", False),
                                    ling32=getattr(self, "ling32_engine", False),

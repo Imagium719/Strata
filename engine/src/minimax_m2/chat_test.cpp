@@ -3,6 +3,7 @@
 #include "cpu_experts.hpp"
 #include "sampler.hpp"
 #include "lookup.hpp"
+#include "decode_rows.hpp"
 #include "sessions.hpp"
 #include "strata/core/serve_input.hpp"
 #include <chrono>
@@ -29,7 +30,7 @@ std::vector<int> parse_ids(const std::string& input, size_t) {
 
 struct Model {
     int stride = 256, capacity = 32, eos = 200020;
-    int suffix = 0, lookup_t = 4;
+    int suffix = 0, lookup_t = 4, active_slot = 0, parallel = 1;
     std::unique_ptr<CpuExperts> cpu_experts;
     std::unique_ptr<mm2::Sessions> sessions;
     struct Stats { size_t misses = 0, bytes = 0, exchange = 0, uploads = 0, cpu = 0; };
@@ -37,6 +38,12 @@ struct Model {
     std::vector<std::pair<int, int>> chunks;
 
     int widest = 0;
+    void decode(const mm2::DecodeRows& rows, std::vector<float>& logits) {
+        widest = std::max(widest, rows.size);
+        logits.assign(size_t(rows.size) * Vocab, 0.f);
+        for (int t = 0; t < rows.size; ++t)
+            logits[size_t(t) * Vocab + rows.token[t] + rows.slot[t] + rows.position[t]] = 10.f;
+    }
     void forward(const int* input, int count, int start, int, std::vector<float>* scores, bool prompt,
                  void* = nullptr, const std::function<void(int)>& progress = {}) {
         std::fill(scores->begin(), scores->end(), 0.f);
@@ -105,4 +112,27 @@ int main() {
         std::cerr << replies.str();
         return 4;
     }
+
+    fixture::DecodeSlots batch(2);
+    fixture::Model grouped;
+    grouped.parallel = 2;
+    std::string command = "BGEN 1 5 slot_read=1 1,2,3";
+    if (batch.admission(command) != 1 || command != "GEN 5 slot_read=1 1,2,3") return 5;
+    fixture::ChatRequest a, b;
+    a.parse("GEN 3 9", true, 256);
+    b.parse(command, true, 256);
+    batch.slots[0].history.ids = {9, 5};
+    batch.slots[1].history.ids = {1, 2, 3, 5};
+    batch.start(0, a);
+    batch.start(1, b);
+    output = std::cout.rdbuf(replies.rdbuf());
+    batch.step(grouped); // slot 0 token 6, slot 1 token 9
+    batch.cancel("BSTOP 1");
+    batch.step(grouped); // slot 0 token 8, limit
+    std::cout.rdbuf(output);
+    if (batch.running || grouped.widest != 2 ||
+        batch.slots[0].history.ids != std::vector<int>{9,5,6} ||
+        batch.slots[1].history.ids != std::vector<int>{1,2,3,5} ||
+        replies.str().find("BT 0 6\nBT 1 9\nBDONE 1 2 cancel ") == std::string::npos ||
+        replies.str().find("BT 0 8\nBDONE 0 3 length ") == std::string::npos) return 6;
 }

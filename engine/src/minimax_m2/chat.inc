@@ -32,7 +32,10 @@ struct ChatRequest {
                 else if (key == "penalty_present") v >> s.presence;
                 else if (key == "penalty_freq") v >> s.frequency;
                 else if (key == "seed") v >> seed;
-                else if (key == "logprobs") {
+                else if (key == "slot_read") {
+                    require(v.str() == "1", "invalid slot_read");
+                    continue;
+                } else if (key == "logprobs") {
                     v >> logprobs;
                     require(logprobs >= 0 && logprobs <= 20, "logprobs expects 0..20");
                 } else if (key == "allowed") {
@@ -67,42 +70,51 @@ struct ChatRequest {
     }
 };
 
+#include "slots.inc"
+
 void chat_loop(Model& model, bool serve) {
     constexpr int EndThink = 200051;
     strata::serve::LineInput in;
     if (serve) {
-        in.start(/*reset_on_gen=*/true);
+        in.start(/*reset_on_gen=*/true, /*reset_on_bgen=*/model.parallel > 1);
         std::cout << "INFO engine=strata-minimax-m2 arch=minimax-m2 backend=cuda layers=" << Layers
                   << " vocab=" << Sampler::TokenCount << " chunk=" << model.capacity
                   << " session_reuse=1 logit_bias=1 images=0 spec=" << (model.suffix ? "lookup" : "off")
+                  << " batch_slots=" << (model.parallel > 1 ? model.parallel : 0)
+                  << " slot_read=" << (model.parallel > 1)
                   << "\nREADY " << model.stride << " stop" << std::endl;
     } else std::cout << "READY" << std::endl;
-    History history;
-    auto& cached = history.ids;
+    DecodeSlots batch(model.parallel);
     std::vector<float> scores(Vocab);
-    // Decoding one token and prefilling a full chunk can round differently.
-    // Keep the last prompt's unmodified logits for an identical retry. Sampling
-    // penalties mutate scores in place, so they must never touch this copy.
-    auto& prompt_scores = history.prompt_scores;
-    auto& prompt_length = history.prompt_length;
     for (std::string line;;) {
         if (serve) {
-            if (!in.next(line) || line == "QUIT") break;
+            if (!batch.next(model, in, line)) break;
         } else if (!std::getline(std::cin, line) || line == "quit") break;
         if (serve && (line.starts_with("SAVE ") || line.starts_with("RESTORE "))) {
-            if (model.sessions) model.sessions->command(line, history, std::cout);
+            if (batch.running) std::cout << "SERR busy 0 decode active" << std::endl;
+            else if (model.sessions) model.sessions->command(line, batch.slots[0].history, std::cout);
             else std::cout << "SERR invalid 0 session files disabled" << std::endl;
             continue;
         }
+        const bool admission = serve && line.starts_with("BGEN ");
         ChatRequest q;
         try {
+            model.active_slot = admission ? batch.admission(line) : 0;
+            require(admission || !batch.running, "active batch needs BGEN");
             q.parse(line, serve, model.stride);
+            require(!admission || q.limit == 1 || q.logprobs < 0, "batch tokens have no LP line");
         } catch (const std::exception& ex) {
             if (!serve) throw;
             std::cout << "ERR " << ex.what() << std::endl;
             continue;
         }
-        if (serve && model.sessions) model.sessions->select(q.ids, history);
+        const int slot = model.active_slot;
+        auto& history = batch.slots[slot].history;
+        auto& cached = history.ids;
+        // Keep logits from before sampling penalties for identical retries.
+        auto& prompt_scores = history.prompt_scores;
+        auto& prompt_length = history.prompt_length;
+        if (serve && !slot && model.sessions) model.sessions->select(q.ids, history);
         int n = int(q.ids.size()), start = 0;
         if (q.reuse)
             while (start < n-1 && start < int(cached.size()) && cached[start] == q.ids[start]) ++start;
@@ -111,6 +123,7 @@ void chat_loop(Model& model, bool serve) {
         if (serve && start) std::cout << "RESUME " << start << std::endl;
         auto before = Clock::now();
         int read = start;
+        bool yielded = false;
         struct PromptStopped {};
         auto progress = [&](int done) {
             read = start+done;
@@ -118,6 +131,12 @@ void chat_loop(Model& model, bool serve) {
             const auto ms = std::chrono::duration<double, std::milli>(Clock::now()-before).count();
             std::cout << "PP " << read << " " << n << " " << ms << " " << done*1000/ms << std::endl;
             if (in.stop.load()) throw PromptStopped{};
+            std::string ask;
+            if (read < n && model.parallel > 1 && in.try_next(ask, "BYIELD ") &&
+                ask == "BYIELD " + std::to_string(slot)) {
+                yielded = true;
+                throw PromptStopped{};
+            }
         };
         try {
             if (start == n) scores = prompt_scores;
@@ -139,11 +158,15 @@ void chat_loop(Model& model, bool serve) {
         int fed = 0, made = 0, verified = 0, accepted = 0, offered = 0;
         std::unique_ptr<mm2::Lookup> lookup;
         std::vector<float> window;
-        if (model.suffix)
+        if (model.suffix && !admission)
             lookup = std::make_unique<mm2::Lookup>(model.suffix, model.lookup_t, model.stride, cached);
         std::vector<float> raw;
         CpuExperts::DecodeHost host(model.cpu_experts.get());
-        while (made < q.limit) {
+        if (yielded) {
+            std::cout << "YIELDED " << slot << " " << read << std::endl;
+            reason = "yield";
+        }
+        while (!yielded && made < q.limit) {
             if (in.stop.load()) { reason = "cancel"; break; }
             const bool decode = made != 0;
             const auto round = Clock::now();
@@ -184,11 +207,13 @@ void chat_loop(Model& model, bool serve) {
             accepted += matches;
             if (decode && lookup)
                 lookup->observe(matches, std::chrono::duration<double, std::milli>(Clock::now()-round).count());
-            if (reason != "length") break;
+            if (admission || reason != "length") break;
             // KV beyond the verified prefix is overwritten by the next forward.
         }
         // The last emitted token has no KV until it has gone through forward().
-        cached.resize(q.reuse ? read+fed : 0);
+        const bool continuing = admission && reason == "length" && made == 1 && made < q.limit;
+        if (continuing) batch.start(slot, q);
+        else cached.resize(q.reuse ? read+fed : 0);
         auto after = Clock::now();
         const double decode_ms = std::chrono::duration<double, std::milli>(after-middle).count();
         const auto stats = model.take_stats();
@@ -212,6 +237,7 @@ void chat_loop(Model& model, bool serve) {
                       << " " << accepted << " " << offered << " " << start << " " << lookups-stats.misses << " " << lookups << " " << stats.uploads
                       << " 0 0 " << read-start << " 0 chunk=" << model.capacity
                       << " experts_streamed=" << prompt_stats.uploads << std::endl;
+            if (admission) std::cout << "BADM " << slot << " " << continuing << std::endl;
         } else std::cout << "END " << reason << std::endl;
     }
 }
