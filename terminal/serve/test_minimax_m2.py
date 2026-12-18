@@ -12,7 +12,7 @@ TERMINAL = Path(__file__).resolve().parents[1]
 if str(TERMINAL) not in sys.path:
     sys.path.insert(0, str(TERMINAL))
 
-from serve import minimax_m2_kind as m2, server
+from serve import minimax_dialect, minimax_m2_kind as m2, server
 from strata_cli import minimax_m2_cmd as launcher
 
 
@@ -79,6 +79,36 @@ class MiniMax(unittest.TestCase):
             (root / "m.m2rp").write_bytes(b"truncated")
             with self.assertRaises(ValueError):
                 launcher.config(a)
+
+    def test_native_tools(self):
+        lookup = {"name": "lookup", "parameters": {"type": "object", "properties": {
+            "city": {"type": "string"}, "n": {"type": "integer"}, "ids": {"type": "array"}}}}
+        self.assertEqual(minimax_dialect.declarations([lookup]), [{"type": "function", "function": lookup}])
+        begin = minimax_dialect.force_text("<tool_call>\n<function=lookup>\n")
+        self.assertEqual(begin, '<minimax:tool_call>\n<invoke name="lookup">\n')
+        self.assertEqual(minimax_dialect.force_text("<tool_call>\n"), "<minimax:tool_call>\n")
+        answer = ('notes</think>\nChecking.\n' + begin + '<parameter name="city">成都</parameter>'
+                  '<parameter name="n">5</parameter>\n<parameter name="ids">[2,3]</parameter></invoke>\n'
+                  '<invoke name="lookup"><parameter name="city">Paris</parameter></invoke></minimax:tool_call>')
+        for step in (1, 2, 5, 1024):
+            parser = server.parser_for_template(minimax_dialect.OPEN)(
+                thinking=True, tools=[lookup], declared_only=True, stream_tools=True)
+            events = []
+            for i in range(0, len(answer), step):
+                events.extend(parser.feed(answer[i:i+step]))
+            events.extend(parser.finish("stop"))
+            calls = [e.call for e in events if e.kind == "tool_call"]
+            self.assertEqual([c.name for c in calls], ["lookup", "lookup"])
+            self.assertEqual([c.arguments for c in calls], [
+                {"city": "成都", "n": 5, "ids": [2, 3]}, {"city": "Paris"}])
+            self.assertEqual("".join(e.text for e in events if e.kind == "content").strip(), "Checking.")
+            self.assertEqual("".join(e.text for e in events if e.kind == "reasoning").strip(), "notes")
+
+    def test_sampling_extensions(self):
+        params = {"logit_bias": {"12": -100}, "logprobs": True, "top_logprobs": 3,
+                  "allowed_token_ids": [4, 5], "seed": 0}
+        self.assertEqual(m2.sampling_keys(params), " seed=0 logprobs=3 allowed=4,5 logit_bias=12:-100")
+        m2.refuse(SimpleNamespace(minimax_m2_engine=True, info={"logit_bias": 1}), params)
 
     def test_prompt(self):
         prefix = "]~b]ai\n<think>\n"

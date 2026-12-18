@@ -63,6 +63,7 @@ class ChatTemplate:
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")
+        self._is_minimax_m2 = "<minimax:tool_call>" in self.source
         self._is_hy4 = "<tool_calls{}>" in self.source or "<\uff5creasoning_mode" in self.source
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
         from serve import toolformat as _toolformat
@@ -80,6 +81,9 @@ class ChatTemplate:
                     if i == len(messages) - 1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
                                                       and not _text_of(m.get("content")).strip()
                                                       and not _has_image(m.get("content")) and not m.get("tool_calls"))]
+        if self._is_minimax_m2 and tools:
+            from serve import minimax_dialect
+            tools = minimax_dialect.declarations(tools)
         if self._is_hy4 and kwargs:
             from serve import hy4_dialect
             kwargs = hy4_dialect.template_kwargs(kwargs)
@@ -119,6 +123,9 @@ class ChatTemplate:
             replies = [f"strata_caps_result_{i}" for i in range(count)]
             messages += [{"role": "tool", "content": reply} for reply in replies] + [user]
             prompt = render(messages, tools)
+            if self._is_minimax_m2:
+                from serve import minimax_dialect
+                prompt = minimax_dialect.MiniMaxDialect().feed(prompt, final=True)
             # Instructions include example XML and literal tag names, which are not model output. Parse only
             # complete calls to our probe functions, using the same body parser as OutputParser.
             bodies = re.findall(r"<tool_call>\s*(<function=strata_caps_call_\d+>.*?</function>)\s*</tool_call>",
@@ -171,8 +178,9 @@ class ChatTemplate:
                     "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
                     "supports_parallel_tool_calls": hy4_calls(2),
                     "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
+        markers = ("<minimax:tool_call>", "<invoke ") if self._is_minimax_m2 else ("<tool_call>", "<function=")
         return {"supports_tools": all(s in tool_prompt for s in
-                                      ("strata_caps_call_0", "strata_caps_description", "<tool_call>", "<function=")),
+                                      ("strata_caps_call_0", "strata_caps_description", *markers)),
                 "supports_tool_calls": calls_supported(1),
                 "supports_system_role": "strata_caps_system" in render(
                     [{"role": "system", "content": "strata_caps_system"}, user]),
@@ -3153,6 +3161,23 @@ class Hy4OutputParser(OutputParser):
         return out + super().finish(reason)
 
 
+class MiniMaxOutputParser(OutputParser):
+    """Read the MiniMax wrapper, keeping Strata's tool validation and reasoning state."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        from serve import minimax_dialect
+        self._dialect = minimax_dialect.MiniMaxDialect()
+
+    def feed(self, delta: str) -> list[Event]:
+        return super().feed(self._dialect.feed(delta))
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        tail = self._dialect.feed("", final=True)
+        out = super().feed(tail) if tail else []
+        return out + super().finish(reason)
+
+
 class Ling32OutputParser(OutputParser):
     """The parser for Ling-3.2-Air: the model writes its calls as `<tool_call>NAME\\n<arg_key>K</arg_key>\\n<arg_value>V</arg_value>\\n</tool_call>` and its reasoning as
     `<think>...</think>`; serve/ling32_dialect.py turns the first into the form OutputParser reads as the text arrives, and everything else (reasoning, content, declared-tool
@@ -3227,6 +3252,8 @@ def parser_for_template(source: str | None):
     the JSON form gets JsonOutputParser; the XML form every Strata model ships with, templates without tools, and forms nothing
     here reads keep OutputParser (the same class as before this existed)."""
     from serve import toolformat
+    if "<minimax:tool_call>" in (source or ""):
+        return MiniMaxOutputParser
     kind = toolformat.tool_format(source or "")
     if kind == "hy4":
         return Hy4OutputParser

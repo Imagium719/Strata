@@ -4774,6 +4774,8 @@ class Service:
         self.inkling = getattr(engine, "inkling_engine", False) is True   # the Inkling-2-Mini engine: its end tokens & channel tags
         self.minimax_m2 = getattr(engine, "minimax_m2_engine", False) is True
         if self.minimax_m2:
+            from serve import minimax_dialect
+            self._force_text = minimax_dialect.force_text
             self.stop_ids = {minimax_m2_kind.EOS}
             self.literals = literal_tags(list(tokenizer.special_tokens))
         self.ling32 = getattr(engine, "ling32_engine", False) is True    # the Ling-3.2-Air engine: its end tokens, its tagged texts that stay text in a message

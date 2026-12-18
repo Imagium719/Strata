@@ -1,5 +1,8 @@
 #pragma once
+#include "strata/core/logit_bias.hpp"
 #include <algorithm>
+#include <sstream>
+#include <iomanip>
 #include <cmath>
 #include <cstddef>
 #include <numeric>
@@ -19,6 +22,30 @@ struct Sampler {
     std::vector<int> order;
     std::vector<double> sums;
     std::vector<int> counts, touched;
+    std::vector<float> bias;
+
+    // Strata's LP protocol reports raw head scores, before sampling filters,
+    // private logit biases or penalties. Skip the padding at the end of M2.
+    static std::string probabilities(const std::vector<float>& raw, int token, int k, const std::vector<int>& ids) {
+        const auto first = raw.begin(), last = first + TokenCount;
+        const double high = *std::max_element(first, last);
+        double sum = 0;
+        for (auto it = first; it != last; ++it) sum += std::exp(double(*it)-high);
+        const double log_z = high + std::log(sum);
+        std::ostringstream lp;
+        lp << std::fixed << std::setprecision(6) << "LP " << raw[token]-log_z;
+        if (!ids.empty()) {
+            for (auto i : ids) if (i != token && i >= 0 && i < TokenCount) lp << ' ' << i << ':' << raw[i]-log_z;
+        } else if (k > 0) {
+            std::vector<int> order(TokenCount);
+            std::iota(order.begin(), order.end(), 0);
+            std::partial_sort(order.begin(), order.begin()+k, order.end(), [&](int a, int b) {
+                return raw[a] == raw[b] ? a < b : raw[a] > raw[b];
+            });
+            for (int j = 0; j < k; ++j) lp << ' ' << order[j] << ':' << raw[order[j]]-log_z;
+        }
+        return lp.str();
+    }
 
     int next(std::vector<float>& scores, const std::vector<int>& history) {
         if (scores.size() < TokenCount || top_k < 0 ||
@@ -37,6 +64,10 @@ struct Sampler {
                 if (presence || frequency) x -= presence + frequency*counts[id];
                 counts[id] = 0;
             }
+        }
+        if (!bias.empty()) {
+            if (bias.size() != TokenCount) throw std::runtime_error("invalid MiniMax bias vector");
+            for (int i = 0; i < TokenCount; ++i) scores[i] += bias[i];
         }
         if (!temperature || top_k == 1)
             return std::max_element(scores.begin(), scores.begin() + TokenCount) - scores.begin();

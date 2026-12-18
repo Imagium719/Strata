@@ -59,6 +59,9 @@ int main() {
         "GEN 2 1,2,5\n"                   // retry uses the original unpenalized logits
         "GEN 1 1,2,7\n"                   // same length, different final token
         "GEN 1 1,2\n"                     // shorter prefix needs a fresh final row
+        "GEN 1 logprobs=2 logit_bias=5:-100 1,2\n"
+        "GEN 1 logprobs=0 allowed=5,6,7 logit_bias=7:100 1,2\n"
+        "GEN 1 logit_bias=200054:1 1,2\n"
         "QUIT\n");
     std::ostringstream responses;
     auto input = std::cin.rdbuf(commands.rdbuf());
@@ -70,5 +73,7 @@ int main() {
     if (wire.find("T 6\nT 200020\nDONE 2 3 ") == std::string::npos ||
         wire.find("ERR unsupported GEN key\nRESUME 3\nT 5\nT 200020\nDONE 2 3 ") == std::string::npos)
         return 1;
+    if (wire.find("T 6\nLP ") == std::string::npos || wire.find(" 5:") == std::string::npos ||
+        wire.find("T 7\nLP ") == std::string::npos || wire.find("ERR logit_bias") == std::string::npos) return 3;
     if (model.chunks != std::vector<std::pair<int, int>>{{0, 3}, {2, 1}, {1, 1}}) return 2;
 }

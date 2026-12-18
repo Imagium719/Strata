@@ -5,6 +5,8 @@ static_assert(Sampler::TokenCount <= Vocab);
 struct ChatRequest {
     int limit = 0, cap = 0, reuse = 1;
     Sampler sampler{};
+    int logprobs = -1;
+    std::vector<int> allowed;
     std::vector<int> ids;
 
     void parse(const std::string& line, bool serve, int stride) {
@@ -30,6 +32,18 @@ struct ChatRequest {
                 else if (key == "penalty_present") v >> s.presence;
                 else if (key == "penalty_freq") v >> s.frequency;
                 else if (key == "seed") v >> seed;
+                else if (key == "logprobs") {
+                    v >> logprobs;
+                    require(logprobs >= 0 && logprobs <= 20, "logprobs expects 0..20");
+                } else if (key == "allowed") {
+                    allowed = parse_ids(v.str(), Sampler::TokenCount);
+                    continue;
+                } else if (key == "logit_bias") {
+                    std::string why;
+                    if (!strata::core::parse_logit_bias(v.str(), Sampler::TokenCount, s.bias, why))
+                        throw std::invalid_argument(why);
+                    continue;
+                }
                 else throw std::invalid_argument("unsupported GEN key");
                 require(v && v.eof(), "invalid GEN parameter");
             }
@@ -60,7 +74,7 @@ void chat_loop(Model& model, bool serve) {
         in.start(/*reset_on_gen=*/true);
         std::cout << "INFO engine=strata-minimax-m2 arch=minimax-m2 backend=cuda layers=" << Layers
                   << " vocab=" << Sampler::TokenCount << " chunk=" << model.capacity
-                  << " session_reuse=1 images=0 spec=off\nREADY " << model.stride << " stop" << std::endl;
+                  << " session_reuse=1 logit_bias=1 images=0 spec=off\nREADY " << model.stride << " stop" << std::endl;
     } else std::cout << "READY" << std::endl;
     History history;
     auto& cached = history.ids;
@@ -122,6 +136,7 @@ void chat_loop(Model& model, bool serve) {
         std::string reason = "length";
         bool closed = false;
         int fed = 0, made = 0;
+        std::vector<float> raw;
         CpuExperts::DecodeHost host(model.cpu_experts.get());
         while (made < q.limit) {
             if (in.stop.load()) { reason = "cancel"; break; }
@@ -129,10 +144,14 @@ void chat_loop(Model& model, bool serve) {
                 model.forward(&cached.back(), 1, n+fed, 1, &scores, false);
                 ++fed;
             }
+            if (q.logprobs >= 0) raw = scores;
             int token = q.sampler.next(scores, cached);
             if (!closed && q.cap && made == q.cap && token != model.eos) token = EndThink;
             closed |= token == EndThink;
-            std::cout << (serve ? "T " : "TOKEN ") << token << std::endl;
+            std::cout << (serve ? "T " : "TOKEN ") << token;
+            if (q.logprobs >= 0)
+                std::cout << '\n' << Sampler::probabilities(raw, token, q.logprobs, q.allowed);
+            std::cout << std::endl;
             ++made;
             if (!serve) {
                 if (!std::getline(std::cin, line)) return;

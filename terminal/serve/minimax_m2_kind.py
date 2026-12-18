@@ -60,14 +60,22 @@ def sampling_keys(sampling):
             keys.append(f"{wire}={v}")
     seed = sampling.get("seed")
     keys.append(f"seed={seed % 2**64 if type(seed) is int else secrets.randbits(63)}")
-    return " " + " ".join(keys)
+    from serve import logit_bias
+    from serve.server_parts.core import allowed_ids, top_logprobs
+    k = top_logprobs(sampling)
+    if k is not None:
+        keys.append(f"logprobs={k}")
+        allowed = allowed_ids(sampling)
+        if allowed:
+            keys.append("allowed=" + ",".join(str(i) for i in allowed))
+    return " " + " ".join(keys) + logit_bias.engine_key(sampling.get("logit_bias"))
 
 
 def refuse(engine, req):
     if getattr(engine, "minimax_m2_engine", False) is not True:
         return
     from serve.server_parts.core import top_logprobs
-    if top_logprobs(req) is not None or req.get("logit_bias"):
-        raise ValueError("MiniMax M2 does not support logprobs or logit_bias")
-    if req.get("tools") or req.get("functions") or req.get("tool_choice") not in (None, "none"):
-        raise ValueError("MiniMax M2 supports text conversations only")
+    if (top_logprobs(req) is not None or req.get("logit_bias")) and getattr(engine, "info", {}).get("logit_bias") != 1:
+        raise ValueError("rebuild the MiniMax M2 engine for logprobs or logit_bias")
+    if any(not isinstance(t, dict) for t in req.get("tools") or []):
+        raise ValueError("expected a list of tool schemas")
