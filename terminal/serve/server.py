@@ -5161,6 +5161,10 @@ class Service:
         from_client = value is not None
         if value is None:
             value = self.reasoning_budget_tokens
+            if not value and not self.reasoning_budget_configured and getattr(self, "minimax_m2", False):
+                level = req.get("strata_effort")
+                if isinstance(level, str):
+                    value = minimax_m2_kind.EFFORT_BUDGETS.get(level, 0)
             if not value and not self.reasoning_budget_configured and getattr(self, "inkling", False):
                 value = self.inkling_default_budget(req.get("strata_effort"))   # Inkling: a default by level when neither the request nor the config says (0 = none)
         if isinstance(value, float) and value.is_integer():
@@ -6344,7 +6348,10 @@ class Service:
             if isinstance(req, dict):
                 req["strata_effort"] = word      # (the default budget of this level: reasoning_budget)
             return ids, level > 0.0 and not force, max_new
-        return ids, thinking_enabled(kwargs), max_new
+        thinking = thinking_enabled(kwargs)
+        if getattr(self, "minimax_m2", False) and isinstance(req, dict):
+            req["strata_effort"] = (kwargs.get("reasoning_effort") or "high") if thinking else None
+        return ids, thinking, max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
 

@@ -242,6 +242,39 @@ class MiniMax(unittest.TestCase):
             self.assertEqual(m2.sampling_keys({"seed": 0, "strata_tune": {"aux_cpus": value}}), " seed=0" + suffix)
         m2.refuse(SimpleNamespace(minimax_m2_engine=True, info={"logit_bias": 1}), params)
 
+    def test_request_effort_sets_a_budget_without_changing_the_m2_template(self):
+        from serve import frontend
+        tok = server.ByteTokenizer()
+        tok.special_tokens = []
+        engine = SimpleNamespace(minimax_m2_engine=True, batch=0, max_context=65536)
+        tpl = frontend.ChatTemplate(None, source="{# <minimax:tool_call> #}{{ messages[0].content }}]~b]ai\n<think>{{ '\\n' }}")
+        svc = server.Service(engine, tok, tpl)
+        self.addCleanup(frontend.use_family, frontend._FAMILY)
+        svc.set_family(m2.ARCH)
+        svc.config_effort = "high"
+
+        def prepare(**opts):
+            req = svc.with_shared(dict(messages=[dict(role="user", content="test")], **opts), "openai")
+            ids, thinking, _ = svc.prepare(*frontend.openai_to_messages(req), max_new=32000, req=req)
+            return ids, thinking, svc.reasoning_budget(req)
+
+        ids, on, budget = prepare()
+        self.assertTrue(on)
+        self.assertEqual(budget, 8192)
+        for level, limit in (("minimal", 1024), ("low", 2048), ("medium", 4096), ("high", 8192),
+                             ("xhigh", 16384), ("max", 16384)):
+            self.assertEqual(prepare(reasoning_effort=level), (ids, True, limit))
+        self.assertEqual(prepare(reasoning={"effort": "low"}), (ids, True, 2048))
+        self.assertEqual(prepare(chat_template_kwargs={"reasoning_effort": "medium"}), (ids, True, 4096))
+        off_ids, on, limit = prepare(reasoning_effort="none")
+        self.assertFalse(on)
+        self.assertIsNone(limit)
+        self.assertNotEqual(ids, off_ids)
+        self.assertEqual(prepare(reasoning_effort="low", reasoning_budget_tokens=37), (ids, True, 37))
+        self.assertEqual(prepare(reasoning_effort="low", thinking_budget=0), (ids, True, None))
+        with self.assertRaises(ValueError):
+            prepare(reasoning_effort="unknown")
+
     def test_prompt(self):
         prefix = "]~b]ai\n<think>\n"
         svc = SimpleNamespace(hy4=False, minimax_m2=True, template=SimpleNamespace(render=lambda *a, **kw: prefix))

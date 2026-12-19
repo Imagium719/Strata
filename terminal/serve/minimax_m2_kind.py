@@ -7,6 +7,10 @@ ARCH = "minimax-m2"
 EXE = "strata-minimax-m2"
 EOS = 200020
 
+# The M2 template has a thinking switch but no effort words. These are
+# server-side limits for the reasoning span, in generated tokens.
+EFFORT_BUDGETS = {"minimal": 1024, "low": 2048, "medium": 4096, "high": 8192, "xhigh": 16384}
+
 
 def is_m2(cfg):
     return cfg.get("arch") == ARCH

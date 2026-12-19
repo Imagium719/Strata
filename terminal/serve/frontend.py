@@ -225,6 +225,11 @@ def use_family(family: str | None) -> None:
     _FAMILY = family
     _OFF_KWARGS = {"reasoning_effort": "no_think"} if family == "hy4-flash" else {"enable_thinking": False}
     EFFORT.clear()
+    if family == "minimax-m2":
+        from serve.minimax_m2_kind import EFFORT_BUDGETS
+        EFFORT.update(_EFFORT_QWEN)
+        EFFORT.update({level: level for level in EFFORT_BUDGETS})
+        return
     if family == "hy4-flash":
         EFFORT.update(EFFORT_HY4_FLASH)
         return
@@ -3163,6 +3168,8 @@ class Hy4OutputParser(OutputParser):
 
 class MiniMaxOutputParser(OutputParser):
     """Read the MiniMax wrapper, keeping Strata's tool validation and reasoning state."""
+
+    wrap_up = "\n</think>\n\n"
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

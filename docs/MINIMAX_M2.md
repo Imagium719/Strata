@@ -72,6 +72,26 @@ connection. Send messages and let the server apply the model's template.
 `--thinking off` starts replies with an empty reasoning span. With thinking
 on, leave output room for both reasoning and the answer.
 
+Set `--thinking on` for a default of `high`. A request can override this
+with `reasoning_effort` on Chat Completions or `reasoning.effort` on
+Responses. The MiniMax template has a thinking switch. Strata implements
+the levels by limiting how long the model can think before it answers.
+
+| Request level | Thinking budget in tokens |
+| --- | ---: |
+| `none` or `off` | Thinking disabled |
+| `minimal` | 1,024 |
+| `low` | 2,048 |
+| `medium` | 4,096 |
+| `high` | 8,192 |
+| `xhigh` or `max` | 16,384 |
+
+The model can finish thinking earlier. The total output limit includes
+both reasoning and the final answer. Strata can shorten the budget to
+leave room for the answer. Set `reasoning_budget_tokens` to specify your
+own budget. Zero removes the explicit limit. Use `reasoning_effort: "none"`
+to disable thinking for one request.
+
 ```sh
 python terminal/strata.py launch --status
 python terminal/strata.py launch --stop --preset m27
