@@ -19,12 +19,16 @@
 #define L32_DEP_BARRIER(a, b, c, d, e) ((void)0)
 #endif
 
+// MiniMax uses only ALF-LB routing and expert pruning. Leave KDA, MLA and
+// the Ling-specific fused operations out of that build, including their
+// external kernel references. MSVC resolves these even for unused functions.
 namespace strata::ling32::gpu {
 namespace {
 
 using namespace dev;
 
 __device__ __forceinline__ float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
+#if !defined(STRATA_L32_ROUTER_ONLY)
 __device__ __forceinline__ float siluf(float x) { return x / (1.0f + expf(-x)); }
 __device__ __forceinline__ float bf16f(uint16_t b) { return __uint_as_float(static_cast<uint32_t>(b) << 16); }
 
@@ -1012,6 +1016,7 @@ __global__ void mla_out_kernel(const float* __restrict__ ctx, const uint16_t* __
         if (lane == 0) out[static_cast<size_t>(th) * vhead + v] = a * g;
     }
 }
+#endif
 
 // ============================================================================================ router (ALF-LB)
 // One warp per token.  score = sigmoid(logit [+ add_bias]) + sel_bias; group score = sum of the top 2 scores of its group; the top `topk_group` groups
@@ -1121,6 +1126,7 @@ __global__ void __launch_bounds__(256) alflb_par_kernel(const float* __restrict_
     }
 }
 
+#if !defined(STRATA_L32_ROUTER_ONLY)
 // ------------------------------------------------------------------------------------------------ fused router (decode, N = 1)
 // rmsnorm (post_ln) + the fp32 gate GEMV + the ALF-LB routing in ONE launch, bit-identical to rmsnorm_kernel -> gemv_f32_kernel -> alflb_kernel:
 //   * every block redoes the (tiny) rmsnorm with the identical code (256 threads, same reduction order) into shared memory; block 0 writes `cur` for the experts;
@@ -1276,6 +1282,7 @@ __global__ void __launch_bounds__(256) router_fused_kernel(const float* x, const
         if (lane == 0) *counter = 0u;
     }
 }
+#endif
 
 __global__ void alflb_kernel(const float* __restrict__ logits, const float* __restrict__ add_bias, const float* __restrict__ sel_bias, int E, int n_group, int topk_group,
                              int top_n, float scale, int do_w, int* __restrict__ out_idx, float* __restrict__ out_w) {
@@ -1348,6 +1355,7 @@ __global__ void alflb_kernel(const float* __restrict__ logits, const float* __re
     }
 }
 
+#if !defined(STRATA_L32_ROUTER_ONLY)
 // ============================================================================================ SwiGLU
 // post_silu: min(silu(g), lim) * clamp(u, -lim, lim)  (upstream BailingMoeV3MLP); else silu(min(g, lim)) * clamp(u).  lim <= 0: no clamp.
 __device__ __forceinline__ float swiglu1(float g, float u, float lim, int post_silu) {
@@ -1629,9 +1637,11 @@ __global__ void argmax_kernel(const float* __restrict__ logits, int V, int* __re
         out[blockIdx.x] = i;
     }
 }
+#endif
 
 }  // namespace
 
+#if !defined(STRATA_L32_ROUTER_ONLY)
 // ============================================================================================ host launchers
 void kda_prep(const float* proj, int ps, const float* qw, const float* kw, const float* vw, float* hist, float* qn, float* kn, float* vc, int N, int H, int hd, cudaStream_t s, float* hist_ext,
               int ext_len) {
@@ -1810,6 +1820,7 @@ void router_fused(const float* x, const float* gamma, float eps, float* cur, con
                   float* out_w, int N, cudaStream_t s) {
     router_fused_kernel<<<dim3(RF_E / 8, N), 256, 0, s>>>(x, gamma, eps, cur, gate_w, sel_bias, rlog, counter, topk_group, scale, out_idx, out_w);
 }
+#endif
 
 int g_alflb_ref = 0;   // 1: always the one-warp reference kernel (tests)
 // the lookahead lists (top_n > 8) on the parallel kernel: +5% decode on an R9700 (HIP), -1.3..-2% on an RTX 5090 (CUDA, same ids; the one-block kernel competes with the main stream there), so it defaults
@@ -1878,6 +1889,7 @@ void prune_experts(int* ridx, float* rw, int N, int top_k, float tau, cudaStream
     prune_experts_kernel<<<(N + 31) / 32, 32, 0, s>>>(ridx, rw, N, top_k, tau);
 }
 
+#if !defined(STRATA_L32_ROUTER_ONLY)
 void swiglu(const float* g, int gs, const float* u, int us, float lim, bool post_silu, float* out, int os, int N, int I, cudaStream_t s) {
     swiglu_kernel<<<dim3((I + 255) / 256, N), 256, 0, s>>>(g, gs, u, us, lim, post_silu ? 1 : 0, out, os, I);
 }
@@ -1934,5 +1946,6 @@ void moe_combine_norm(float* x, const float* ye, const float* w, int N, int top_
 }
 
 void argmax_rows(const float* logits, int N, int V, int* out, cudaStream_t s) { argmax_kernel<<<N, 256, 0, s>>>(logits, V, out); }
+#endif
 
 }  // namespace strata::ling32::gpu
