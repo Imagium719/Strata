@@ -6,14 +6,14 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <sys/stat.h>
+#include "temp_dir.hpp"
 
 int main() {
     using namespace mm2;
     namespace fs = std::filesystem;
     namespace core = strata::core;
-    char temp[] = "/tmp/strata-m2-profile-XXXXXX";
-    assert(mkdtemp(temp));
+    mm2::TempDir tmp;
+    const auto temp = tmp.dir.string();
     const auto model = fs::path(temp)/"model";
     std::ofstream(model) << "original";
     const std::string name = std::string(temp)+"/learned.bin";
@@ -24,7 +24,7 @@ int main() {
     ExpertProfile p;
     p.output = name;
     p.minutes = 0;
-    p.open(Top, {{"model", model}}, priority);
+    p.open(Top, {{"model", model.string()}}, priority);
     assert(priority == initial && !p.due(true));
     int ids[Top] = {7, 6, 5, 4, 0, 1, 2, 3};
     p.observe(0, ids, 1);
@@ -35,8 +35,11 @@ int main() {
     resident[2] = 1;
     p.save(resident);
     assert(!p.due(true));
-    struct stat st{};
-    assert(!stat(name.c_str(), &st) && (st.st_mode & 0777) == 0600);
+    assert(std::filesystem::is_regular_file(name));
+#ifndef _WIN32
+    assert((std::filesystem::status(name).permissions() & std::filesystem::perms::all) ==
+           (std::filesystem::perms::owner_read | std::filesystem::perms::owner_write));
+#endif
 
     // Standard readers and the next MiniMax start agree on all slots.
     ExpertProfile::Order from_disk;
@@ -46,7 +49,7 @@ int main() {
     assert(from_disk[0] == initial[2] && from_disk[1] == initial[4*Top]);
     ExpertProfile next;
     next.output = name;
-    next.open(Top, {{"model", model}}, priority);
+    next.open(Top, {{"model", model.string()}}, priority);
     assert(priority == from_disk && next.collecting());
     next.observe(0, ids, 1);
     next.save(resident);
@@ -58,18 +61,17 @@ int main() {
         ExpertProfile other;
         other.output = target;
         auto order = initial;
-        other.open(Top, {{"model", model}}, order);
+        other.open(Top, {{"model", model.string()}}, order);
         assert(order == initial && !other.collecting() && fs::file_size(target) == bytes);
     }
     ExpertProfile read;
     read.input = std::string(temp)+"/partial.bin";
     assert(core::write_expert_profile(read.input, Layers, Top, {{5,1}}, error));
     auto order = initial;
-    read.open(Top, {{"model", model}}, order);
+    read.open(Top, {{"model", model.string()}}, order);
     assert(order.size() == initial.size() && order.front() == initial[5*Top+1] && order[1] == initial[0]);
     assert(core::write_expert_profile(read.input, Layers, Top, {{5,1},{5,1}}, error));
-    try { read.open(Top, {{"model", model}}, order); assert(false); }
+    try { read.open(Top, {{"model", model.string()}}, order); assert(false); }
     catch (const std::invalid_argument&) {}
-    fs::remove_all(temp);
     std::cout << "Saved, restored and validated STRP expert profiles\n";
 }

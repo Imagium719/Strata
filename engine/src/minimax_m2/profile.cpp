@@ -1,3 +1,4 @@
+#include "temp_dir.hpp"
 #include "profile.hpp"
 #include "strata/core/expert_cache.hpp"
 #include <cstdlib>
@@ -24,18 +25,6 @@ bool matches(const fs::path& path, uint64_t model) {
                reinterpret_cast<char*>(id.data()), sizeof(id)) && id == Stamp{Tag, model};
 }
 
-struct Temp {
-    fs::path dir;
-    explicit Temp(const fs::path& target) {
-        auto pattern = (target.parent_path()/".strata-profile-XXXXXX").string();
-        if (!mkdtemp(pattern.data())) throw std::runtime_error("cannot create private expert profile directory");
-        dir = pattern;
-    }
-    ~Temp() {
-        std::error_code ec;
-        fs::remove_all(dir, ec);
-    }
-};
 } // namespace
 
 void ExpertProfile::open(int count, const std::vector<core::SessionModelFile>& files, Order& priority) {
@@ -79,7 +68,7 @@ void ExpertProfile::save(const std::vector<uint8_t>& resident) {
     last_ = Clock::now();
     auto ranking = core::rank_learned_profile(Layers, count_, resident, heat_, prior_);
     std::string error;
-    Temp temp(output);
+    TempDir temp(fs::path(output).parent_path());
     const auto path = temp.dir/"profile";
     if (!core::write_expert_profile(path.string(), Layers, count_, ranking, error))
         throw std::runtime_error(error);

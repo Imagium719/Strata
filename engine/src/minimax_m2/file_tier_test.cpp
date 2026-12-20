@@ -6,7 +6,8 @@
 #include <cstdio>
 #include <iostream>
 #include <stdexcept>
-#include <unistd.h>
+#include "temp_dir.hpp"
+#include <fstream>
 
 static void check(bool ok) {
     if (!ok) throw std::runtime_error("MiniMax file tier test failed");
@@ -15,12 +16,17 @@ static void check(bool ok) {
 int main() {
     using namespace mm2;
     // Nonadjacent role ranges and different blob sizes in a real sparse mapping.
-    auto file = std::tmpfile();
-    check(file);
-    const std::string path = "/proc/self/fd/" + std::to_string(fileno(file));
+    TempDir tmp;
+    const auto path = (tmp.dir / "weights").string();
     std::vector<uint8_t> data(5*4096);
     for (size_t i = 0; i < data.size(); ++i) data[i] = (i*93 + i/115) % 255;
-    check(std::fwrite(data.data(), 1, data.size(), file) == data.size() && std::fflush(file) == 0);
+    auto write = [&](const std::filesystem::path& target) {
+        std::ofstream f(target, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(data.data()), data.size());
+        f.close();
+        check(bool(f));
+    };
+    write(path);
     {
         FileTier tier(3, 5);
         tier.add(3, 1, {5, 412, 9872}, {128, 128, 256});
@@ -77,11 +83,9 @@ int main() {
     strata::core::FileExpertSource::RoleRow bad{{{0, 16}, {10, 1}, {data.size()-2, 3}}};
     check(!source.open_sparse_gguf(path, {bad}, err));
     // A split GGUF can put the gate and down projections in different shards.
-    auto sibling = std::tmpfile();
-    check(sibling);
-    const auto name = std::to_string(fileno(sibling));
+    const std::string name = "second-part";
     std::reverse(data.begin(), data.end());
-    check(std::fwrite(data.data(), 1, data.size(), sibling) == data.size() && !std::fflush(sibling));
+    write(tmp.dir / name);
     {
         FileTier tier(3, 5);
         tier.add(3, 1, {5, 412, 9872}, {128, 128, 256}, {name, "", name});
@@ -96,7 +100,5 @@ int main() {
     bad[2] = {0, 100};
     check(!source.open_sparse_gguf(path, {bad}, err, {name}));
     check(!source.open_sparse_gguf(path, {bad}, err, {name, "../fd/"+name, ""}));
-    std::fclose(sibling);
-    std::fclose(file);
     std::cout << "Sparse role reads, staging reuse, prefetch and promotion guards passed\n";
 }

@@ -1,3 +1,4 @@
+#include "environment.hpp"
 #include "helpers.hpp"
 
 #include <algorithm>
@@ -25,7 +26,7 @@ template<class T> T* alloc(size_t count) {
     return p;
 }
 void test(bool fallback, bool reduce) {
-    if (fallback) setenv("STRATA_PEER_NO_P2P", "1", 1);
+    if (fallback) mm2::set_env("STRATA_PEER_NO_P2P", "1");
     std::mt19937 rng(520);
     const auto a = K::native_expert_layout(12, 14, Hidden, 512);
     const auto b = K::native_expert_layout(12, 13, Hidden, 1024);

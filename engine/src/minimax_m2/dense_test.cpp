@@ -1,5 +1,6 @@
 // Compare batched attention projections and router logits against the
 // single-row decoder with just the first layer of a local M2.7 checkpoint.
+#include "environment.hpp"
 #include "dense.hpp"
 #include "ops.hpp"
 #include "strata/artifact/gguf_reader.hpp"
@@ -28,7 +29,7 @@ int main(int argc, char** argv) try {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) return 77;
     using namespace mm2;
-    if (setenv("STRATA_KQ_SPLIT", "1", 0)) return 1;
+    if (mm2::set_env("STRATA_KQ_SPLIT", "1", false)) return 1;
     namespace K = strata::kernels;
     if (argc != 2) throw std::runtime_error("usage: dense-test MODEL.gguf");
     const auto file = strata::GgufModel::open(argv[1]);

@@ -1,3 +1,4 @@
+#include <bit>
 // Check Q4 and K8/V4 independently of the device view, including a nonzero
 // base, appends across a tile and a shorter rewrite in the middle of the cache.
 #include "ops.hpp"
@@ -104,7 +105,7 @@ struct Reference {
         double err = 0;
         for (int j = 0; j < Head; ++j) {
             double y = 0;
-            for (int c = 0; c < Head; ++c) y += (__builtin_parity(j & c) ? -1.0 : 1.0) * a[c];
+            for (int c = 0; c < Head; ++c) y += ((std::popcount(unsigned(j & c)) & 1) ? -1.0 : 1.0) * a[c];
             assert(std::isfinite(actual[j]));
             err = std::max(err, std::abs(y / (total * std::sqrt(double(Head))) - actual[j]));
         }

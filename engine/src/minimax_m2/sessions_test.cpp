@@ -6,7 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
-#include <sys/stat.h>
+#include "temp_dir.hpp"
 
 namespace {
 using namespace mm2;
@@ -52,8 +52,11 @@ void test(const std::filesystem::path& dir, Kv mode) {
     command("SAVE ", "SERR invalid");
     fill({1,2,3,4,5}, 7);
     command("SAVE ", "SAVED 5 ");
-    struct stat st{};
-    assert(::stat(path.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600);
+    assert(std::filesystem::is_regular_file(path));
+#ifndef _WIN32
+    assert((std::filesystem::status(path).permissions() & std::filesystem::perms::all) ==
+           (std::filesystem::perms::owner_read | std::filesystem::perms::owner_write));
+#endif
     select({1,6,7});
     fill({1,6,7,8}, 9);
     select({1,2,3,9}); // resume only the matching prefix of a sibling turn
@@ -85,9 +88,8 @@ void test(const std::filesystem::path& dir, Kv mode) {
 } // namespace
 
 int main() {
-    char dir[] = "/tmp/m2-session-XXXXXX";
-    assert(mkdtemp(dir));
+    mm2::TempDir tmp;
+    const auto dir = tmp.dir.string();
     std::ofstream(std::filesystem::path(dir)/"model") << "test model identity";
     for (auto mode : {Kv::F16, Kv::Q4, Kv::Q8, Kv::K8V4}) test(dir, mode);
-    std::filesystem::remove_all(dir);
 }

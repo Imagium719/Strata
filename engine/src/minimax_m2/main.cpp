@@ -1,4 +1,6 @@
 // MiniMax M2.7 shape engine for UD-Q4_K_M and mixed-width RP expert packs.
+#include "environment.hpp"
+#include "host_memory.hpp"
 #include "batch_moe.hpp"
 #include "prompt_buffers.hpp"
 #include "cpu_experts.hpp"
@@ -81,19 +83,6 @@ void check(cudaError_t status, const char* what) {
 #define GPU(op) check((op), #op)
 void require(bool ok, const std::string& msg) {
     if (!ok) throw std::runtime_error(msg);
-}
-size_t available() {
-    std::ifstream in("/proc/meminfo");
-    std::string key, rest;
-    while (in >> key) {
-        if (key == "MemAvailable:") {
-            size_t kb = 0;
-            in >> kb;
-            return kb * 1024;
-        }
-        std::getline(in, rest);
-    }
-    throw std::runtime_error("MemAvailable missing");
 }
 std::string block(int i, std::string suffix) { return "blk." + std::to_string(i) + "." + suffix; }
 
@@ -696,11 +685,13 @@ void Model::load(const std::string& path, bool plan) {
                   << " host_buffers=" << file_buffers << " partial_sums=" << helper_config.reduce << "\n";
     }
     if (tier == "A") require(!host, "tier A needs every expert in VRAM");
+    const auto mapped_limit = shared_limit(visible);
+    if (mapped_limit != UINT64_MAX)
+        std::cerr << "WDDM shared memory for pinned buffers after reserve: " << double(mapped_limit)/GiB << " GiB\n";
     if (auto_tier() || ram_cap != size_t(-1)) {
         // Cap the engine's large host allocations together. Reserve space
         // for one cold layer per stage before assigning any rows to disk.
-        const size_t free = available();
-        const size_t budget = std::min(ram_cap, free > 6*GiB ? free-6*GiB : 0);
+        const size_t budget = host_budget(host_memory(), ram_cap, mapped_limit);
         size_t overhead = host_kv + file_buffers + Readers*ReadSize;
         require(budget >= overhead, "RAM budget cannot hold loading buffers and streamed KV");
         if (host > std::min(host_cap, budget-overhead)) {
@@ -785,7 +776,14 @@ void Model::load(const std::string& path, bool plan) {
     }
     std::cerr << "MiniMax tier " << (file_enabled ? "C" : host ? "B" : "A")
               << " host_experts=" << host << " host_kv=" << host_kv << " staging=" << file_buffers << "\n";
-    const auto free_host = available(), minimum = host + file_buffers + host_kv + Readers * ReadSize + 4 * GiB;
+    const auto memory_now = host_memory();
+    const auto free_host = std::min(memory_now.available, memory_now.commit);
+    const size_t pinned = host + file_buffers + host_kv + Readers * ReadSize;
+    const size_t minimum = pinned + 4 * GiB;
+    if (memory_now.commit != UINT64_MAX)
+        std::cerr << "Host RAM " << double(memory_now.available)/GiB << " GiB, commit capacity "
+                  << double(memory_now.commit)/GiB << " GiB\n";
+    require(pinned <= mapped_limit, "pinned buffers exceed WDDM shared memory budget; try --tier auto or a shorter context");
     std::cerr << "Need " << double(host) / GiB << " GiB for host experts, available " << double(free_host) / GiB
               << " GiB\n";
     if (plan) {
@@ -841,7 +839,7 @@ void Model::load(const std::string& path, bool plan) {
             l.kv.stream = c.stream;
             if (i >= cuts[d+1] - c.placement.streamed) {
                 l.kv.device = stage;
-                require(available() > kv_bytes + 3 * GiB, "low RAM before pinning KV");
+                require(memory::pin_step_fits(available(), kv_bytes, 3 * GiB), "low RAM before pinning KV");
                 GPU(cudaMallocHost(&l.kv.host, kv_bytes));
             } else {
                 l.kv.device = shared ? shared + (i - cuts[d]) * layer_kv : c.allocate<half>(layer_kv);
@@ -878,7 +876,7 @@ void Model::load(const std::string& path, bool plan) {
             auto& group = l.groups[j];
             l.fully_resident &= group.count == group.resident;
             const size_t bytes = (group.count - group.resident - group.remote - group.file.count()) * group.layout.bytes;
-            require(available() > bytes + 3 * GiB, "low RAM before pinning expert buffer");
+            require(memory::pin_step_fits(available(), bytes, 3 * GiB), "low RAM before pinning expert buffer");
             if (bytes) GPU(cudaMallocHost(&group.host, bytes));
             std::vector<Byte*> staging;
             if (group.file.any()) {
@@ -1621,9 +1619,9 @@ int number(const std::string& text, int low, int high) {
 
 int main(int argc, char** argv) try {
     using namespace mm2;
-    require(setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 1) == 0, "cannot set PCI order");
+    require(mm2::set_env("CUDA_DEVICE_ORDER", "PCI_BUS_ID") == 0, "cannot set PCI order");
     // This affects only this standalone process. Honor an external override.
-    require(setenv("STRATA_KQ_SPLIT", "1", 0) == 0, "cannot select K-quant kernels");
+    require(mm2::set_env("STRATA_KQ_SPLIT", "1", false) == 0, "cannot select K-quant kernels");
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
         std::cout << Usage;
         return 0;

@@ -1,0 +1,78 @@
+name: MiniMax Windows CUDA
+on:
+  push:
+    branches: [main, codex/m27-windows]
+    paths:
+      - .github/workflows/minimax-windows.yml
+      - engine/src/minimax_m2/**
+      - terminal/**/minimax*.py
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: CUDA compute capability without the dot
+        type: choice
+        default: '89'
+        options: ['75', '80', '86', '89', '90', '120']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 75
+    env:
+      ARCH: ${{ inputs.arch || '89' }}
+      CUDA_PATH: D:\cuda
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install build tools and Python dependencies
+        run: python -m pip install -r terminal/requirements-build.txt -r terminal/requirements.txt pytest
+      - name: Install the NVIDIA compiler and libraries without a GPU driver
+        shell: pwsh
+        run: |
+          $base = 'https://developer.download.nvidia.com/compute/cuda/redist'
+          function Download-Checked($url, $name, $sha) {
+            curl.exe --fail --silent --show-error --location --retry 3 --output $name $url
+            if ($LASTEXITCODE -ne 0 -or (Get-FileHash $name -Algorithm SHA256).Hash -ne $sha) {
+              throw "Download failed validation for $name"
+            }
+          }
+          Set-Location $env:RUNNER_TEMP
+          Download-Checked "$base/redistrib_12.9.1.json" 'cuda.json' '8335301010b0023ee1ff61eb11e2600ca62002d76780de4089011ad77e0c7630'
+          $index = Get-Content cuda.json -Raw | ConvertFrom-Json
+          New-Item -ItemType Directory -Force $env:CUDA_PATH | Out-Null
+          foreach ($package in 'cuda_nvcc','cuda_cudart','cuda_cccl','libcublas') {
+            $pkg = $index.$package.'windows-x86_64'
+            Download-Checked "$base/$($pkg.relative_path)" "$package.zip" $pkg.sha256
+            7z x -y -bd "-o$package" "$package.zip" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Extracting $package failed" }
+            Copy-Item "$package\*\*" $env:CUDA_PATH -Recurse -Force
+          }
+          "$env:CUDA_PATH\bin" >> $env:GITHUB_PATH
+      - name: Build the engine and tests using Visual Studio
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -version "[17.0,18.0)" -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS=%%i"
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          nvcc --version || exit /b 1
+          cmake -S engine -B engine/build/m27 -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_PORTABLE=ON -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_MINIMAX_M2=ON -DSTRATA_BUILD_TESTS=ON -DCMAKE_CUDA_ARCHITECTURES=%ARCH% || exit /b 1
+          cmake --build engine/build/m27 --target src/minimax_m2/all strata-minimax-m2-probe -j 4 || exit /b 1
+      - name: Test CPU paths on the hosted runner
+        run: |
+          engine/build/m27/src/minimax_m2/strata-minimax-m2.exe --help
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ctest --test-dir engine/build/m27 -R '^mm2_(schedule|profile|sessions|layer_split|serve_input|sampler|host_memory)$' --output-on-failure
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m pytest -q terminal/serve/test_minimax_m2.py terminal/tests/terminal/test_minimax_launch.py terminal/tests/tuning/test_minimax.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: strata-minimax-m2-windows-sm${{ env.ARCH }}-cuda12
+          path: engine/build/m27/src/minimax_m2/strata-minimax-m2.exe
+          if-no-files-found: error
+          retention-days: 14
