@@ -50,6 +50,23 @@ class MiniMaxLaunch(unittest.TestCase):
         s.extra = {"--peer-device": "1"}
         self.assertEqual(roles_line(s, self.cat), "Layer GPUs in --gpu order 1  Helper GPUs 0")
 
+    def test_component(self):
+        from strata_control import shape_engine, updater
+        shape = "minimax_m2"
+        name = "strata-minimax-m2"
+        self.assertIn(shape, shape_engine.CUSTOM_SHAPES)
+        self.assertEqual(shape_engine.component_id(shape), name)
+        self.assertEqual(shape_engine.exe_name(shape, target="linux-x86_64"), name)
+        self.assertEqual(shape_engine.exe_name(shape, target="windows-x86_64"), name + ".exe")
+        self.assertEqual(updater._config_component_id({"exe": r"D:\Engines\strata-minimax-m2.EXE"}), name)
+        self.assertEqual(updater._config_component_id({"arch": "minimax-m2", "exe": "component:strata-engine"}), name)
+        for program in (name, "strata", "strata-ling32", name + "-probe"):
+            with mock.patch("subprocess.run", return_value=mock.Mock(
+                    returncode=0, stdout=program + " 0.1.81\n")) as run:
+                ok, _ = shape_engine._test_start(self.root / name, shape=shape)
+                self.assertEqual(ok, program == name)
+                self.assertEqual(run.call_args[0][0][1:], ["--version"])
+
     def test_cpu_placement(self):
         args = ["--family", "minimax-m2", "--model-path", str(self.root), "--plan"]
         config = self.cli(*args, "--set", "pool-workers=auto", "--set", "pool-cores=2-14:2",

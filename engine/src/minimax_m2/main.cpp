@@ -1620,6 +1620,14 @@ int number(const std::string& text, int low, int high) {
 
 int main(int argc, char** argv) try {
     using namespace mm2;
+    if (argc == 2 && std::string_view(argv[1]) == "--version") {
+#ifdef MM2_CALIBRATION
+        std::cout << "strata-minimax-m2-probe " << STRATA_VERSION << '\n';
+#else
+        std::cout << "strata-minimax-m2 " << STRATA_VERSION << '\n';
+#endif
+        return 0;
+    }
     require(mm2::set_env("CUDA_DEVICE_ORDER", "PCI_BUS_ID") == 0, "cannot set PCI order");
     // This affects only this standalone process. Honor an external override.
     require(mm2::set_env("STRATA_KQ_SPLIT", "1", false) == 0, "cannot select K-quant kernels");

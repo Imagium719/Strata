@@ -33,6 +33,8 @@ jobs:
           python-version: '3.12'
       - name: Install build tools and Python dependencies
         run: python -m pip install -r terminal/requirements-build.txt -r terminal/requirements.txt pytest
+      - name: Test Windows launch, tuning and server
+        run: python -m pytest -q terminal/serve/test_minimax_m2.py terminal/tests/terminal/test_minimax_launch.py terminal/tests/tuning/test_minimax.py
       - name: Install the NVIDIA compiler and libraries without a GPU driver
         shell: pwsh
         run: |
@@ -72,7 +74,6 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ctest --test-dir engine/build/m27 -R '^mm2_(schedule|profile|sessions|layer_split|serve_input|sampler|host_memory)$' --output-on-failure
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -m pytest -q terminal/serve/test_minimax_m2.py terminal/tests/terminal/test_minimax_launch.py terminal/tests/tuning/test_minimax.py
       - name: Bundle and verify runtime DLLs with the Strata packager
         shell: pwsh
         run: |
@@ -81,13 +82,17 @@ jobs:
           Copy-Item LICENSE stage/bin/LICENSE-Strata
           $version = python -c "from tools.packaging.build_cuda_windows import ENGINE_SRC,project_version; print(project_version(ENGINE_SRC))"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python tools/packaging/package_engine.py --src stage/bin --backend cuda --platform windows-x86_64 --shape minimax_m2 --arch "sm_$env:ARCH" --entrypoint strata-minimax-m2.exe --version $version --out packaged
+          python tools/packaging/package_engine.py --src stage/bin --backend cuda --platform windows-x86_64 --shape minimax_m2 --arch "sm_$env:ARCH" --version $version --out packaged
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $package = (Get-ChildItem packaged -Directory -ErrorAction Stop).FullName
           python tools/packaging/package_engine.py --verify $package
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           # The user's PC has a driver, but no compiler or toolkit on PATH.
+          $python = (Get-Command python).Source
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $env:PYTHONPATH = "$PWD\terminal"
+          & $python -c "from pathlib import Path; import sys; from strata_control import shape_engine as s; ok, message = s._test_start(Path(sys.argv[1]), shape=s.MINIMAX_M2_SHAPE); print(message); sys.exit(0 if ok else 1)" "$package\strata-minimax-m2.exe"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & "$package\strata-minimax-m2.exe" --help
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "PACKAGE_DIR=$package" >> $env:GITHUB_ENV

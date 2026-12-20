@@ -11,7 +11,11 @@
 #include <cstring>
 #include <numeric>
 #include <random>
+#ifdef _WIN32
+#include "../kernels/cpu/pool_affinity_win.hpp"
+#else
 #include <sched.h>
+#endif
 #include <stdexcept>
 #include <vector>
 
@@ -25,6 +29,26 @@ void check(cudaError_t error) {
 }
 
 void test_host_placement(const CpuExperts* cpu) {
+#ifdef _WIN32
+    // Strata pins the calling thread with CPU Sets so it can restore the
+    // original selection even when it spans multiple processor groups.
+    namespace detail = strata::kernels::cpu::detail;
+    std::vector<ULONG> before, during, after;
+    assert(detail::get_thread_cpu_sets(before));
+    {
+        CpuExperts::DecodeHost host(cpu);
+        assert(detail::get_thread_cpu_sets(during));
+        if (cpu && cpu->host_core() >= 0) {
+            ULONG id;
+            assert(detail::cpu_set_for_core(cpu->host_core(), id));
+            assert(during == std::vector<ULONG>{id});
+        } else {
+            assert(during == before);
+        }
+    }
+    assert(detail::get_thread_cpu_sets(after));
+    assert(after == before);
+#else
     cpu_set_t before{}, during{}, after{};
     if (sched_getaffinity(0, sizeof(before), &before)) return;
     {
@@ -38,6 +62,7 @@ void test_host_placement(const CpuExperts* cpu) {
     }
     assert(!sched_getaffinity(0, sizeof(after), &after));
     assert(CPU_EQUAL(&after, &before));
+#endif
 }
 
 template <class T> T* alloc(size_t n) {

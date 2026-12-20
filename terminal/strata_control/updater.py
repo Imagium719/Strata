@@ -1109,6 +1109,8 @@ def _config_component_id(source) -> str:
         return "strata-inkling"
     if exe_base.startswith("strata-ling32"):
         return "strata-ling32"
+    if exe_base.removesuffix(".exe") == "strata-minimax-m2":
+        return "strata-minimax-m2"
     arch = str(cfg.get("arch") or "").strip().lower()
     if arch in ("hy4flash", "hy4"):
         return "strata-hy4"
@@ -1116,6 +1118,8 @@ def _config_component_id(source) -> str:
         return "strata-inkling"
     if arch == "ling32":
         return "strata-ling32"
+    if arch == "minimax-m2":
+        return "strata-minimax-m2"
     if arch == "qwen4exp_q4_lite":                       # Qwen4-35B-A3B: the shape engine of q4_lite (strata_control/qwen4_family.py COMPONENT)
         return "strata-q4-lite"
     args = cfg.get("args")
