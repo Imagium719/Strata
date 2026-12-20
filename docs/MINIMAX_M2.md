@@ -1,8 +1,10 @@
-# MiniMax M2.7 on Linux with NVIDIA GPUs
+# MiniMax M2.7 on Windows and Linux with NVIDIA GPUs
 
 This fork adds a text model to Strata. Use the source checkout for the
 engine, Terminal, server and desktop host. The upstream installers and model
 catalog have their own list of supported models. No weights are included here.
+
+[Windows 中文使用说明](MINIMAX_M2_WINDOWS.zh-CN.md)
 
 ## Choose a model
 
@@ -28,6 +30,39 @@ checks. The engine does not train, quantize or prune the model on startup.
 Use a C++20 compiler, CMake, Ninja, CUDA and Python. Choose one numeric
 CUDA architecture matching **all** selected cards. For example, use 75
 for a 2080 Ti or 86 for a 3080. The option is off in the ordinary builds.
+
+### Windows x64
+
+Use the x64 Native Tools Command Prompt for Visual Studio 2022 with the CUDA
+Toolkit on PATH. The example uses CUDA 12.9 and SM89. Change 89 to match
+the compute capability reported by `nvidia-smi`, without the decimal point.
+
+```bat
+py -3.12 -m venv .venv
+call .venv\Scripts\activate.bat
+python -m pip install -r terminal/requirements-build.txt -r terminal/requirements.txt
+cmake -S engine -B engine/build/m27 -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_PORTABLE=ON -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 -DSTRATA_BUILD_MINIMAX_M2=ON -DSTRATA_BUILD_TESTS=ON
+cmake --build engine/build/m27 --target strata-minimax-m2 -j 4
+set "MODEL=D:\Models\mindOpen60"
+python terminal/strata.py minimax-m2 --model-path "%MODEL%" --gpu 0 --context 8192 --tier B --plan
+```
+
+Read the RAM check at the end of the plan, even if the command returned
+zero. Start with the same options and remove `--plan` to serve locally.
+Windows uses the smaller of available RAM and commit capacity. On WDDM
+the planner also checks local VRAM pressure, including desktop clients when
+adapter counters are available. Multi-GPU runs check the tightest shared
+segment budget when DXGI reports one. If it is too small, try `--tier auto`
+with the model on a local SSD.
+
+The MiniMax Windows CUDA workflow builds for one architecture at a time.
+Its hosted runner checks compilation, package dependencies, startup and CPU
+paths only. Testing actual inference requires a Windows PC with a matching GPU.
+For a prebuilt engine, extract all files from the matching package into
+`engine/build/m27/src/minimax_m2` and install the Python runtime dependencies.
+Keep the DLLs beside `strata-minimax-m2.exe`.
+
+### Linux
 
 ```sh
 python -m pip install -r terminal/requirements.txt
@@ -188,7 +223,7 @@ foreground until you stop it.
 
 ## Limits and interpretation
 
-This is a Linux CUDA shape engine for text. It shares Strata's cache,
+This is a Windows and Linux CUDA shape engine for text. It shares Strata's cache,
 worker pool, native kernels, server, Terminal and tuning infrastructure.
 The MiniMax forward pass handles attention, routing and groups of different
 expert widths. Some fused paths are specific to SM75. There is no tensor

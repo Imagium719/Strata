@@ -5,8 +5,8 @@
   </picture>
 </p>
 
-> This fork adds [MiniMax M2.7 text chat on Linux CUDA](docs/MINIMAX_M2.md)
-> for UD-Q4_K_M GGUF and mixed-width RP bundles. Build from source to use it.
+> This fork adds [MiniMax M2.7 text chat on Windows and Linux with CUDA](docs/MINIMAX_M2.md)
+> for UD-Q4_K_M GGUF and mixed-width RP bundles. [Windows 中文使用说明](docs/MINIMAX_M2_WINDOWS.zh-CN.md)
 
 <h3 align="center">Run powerful AI on your own computer.</h3>
 <p align="center">Chat, code and work with images, locally.</p>
