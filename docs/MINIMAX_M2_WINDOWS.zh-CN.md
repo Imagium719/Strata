@@ -1,6 +1,6 @@
 # 在 Windows 上用 Strata 运行 MiniMax M2.7
 
-适用于 64 位 Windows 和 NVIDIA 显卡。请使用本 fork 的源码和配套引擎。上游 Strata 安装器有自己的模型列表。模型权重需要单独取得。
+适用于 Windows x64 和 NVIDIA 显卡。预编译版需要支持 AVX2 的 CPU。请使用本 fork 的源码和配套引擎。上游 Strata 安装器有自己的模型列表。模型权重需要单独取得。
 
 ## 准备文件
 
@@ -10,6 +10,8 @@
 
 ```powershell
 nvidia-smi --query-gpu=index,pci.bus_id,name,compute_cap,memory.free --format=csv
+# 用 ZIP 源码时，防止本次 PowerShell 会话切换到电脑上已有的官方版本
+$env:STRATA_NO_HANDOVER = '1'
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r terminal/requirements.txt
 ```
@@ -18,9 +20,10 @@ py -3.12 -m venv .venv
 
 ## 取得 Windows 引擎
 
-**下载构建产物**。在本 fork 的 Actions 页打开 MiniMax Windows CUDA，选择通过的构建。登录 GitHub 后，下载与自己显卡架构相符的 artifact。源码和构建产物尽量选用同一个提交。把整个压缩包解压到仓库的 `engine\build\m27\src\minimax_m2`，使下面这条命令能直接运行。请保留同目录的 DLL、清单和许可文件。使用打包好的引擎可以跳过编译步骤。
+**下载构建产物**。在 [MiniMax Windows CUDA](https://github.com/Imagium719/Strata/actions/workflows/minimax-windows.yml) 选择通过的构建。登录 GitHub 后，下载与自己显卡架构相符的 artifact。文件保留 14 天。源码和构建产物尽量选用同一个提交。把整个压缩包解压到仓库的 `engine\build\m27\src\minimax_m2`，使下面两条命令能直接运行。请保留同目录的 DLL、清单和许可文件。使用打包好的引擎可以跳过编译步骤。
 
 ```powershell
+.\engine\build\m27\src\minimax_m2\strata-minimax-m2.exe --version
 .\engine\build\m27\src\minimax_m2\strata-minimax-m2.exe --help
 ```
 
@@ -58,6 +61,19 @@ $opts = @('minimax-m2', '--model-path', $model, '--gpu', $gpu, '--tier', 'B', '-
 ```
 
 终端显示服务就绪后，在另一个 PowerShell 窗口运行 `(Invoke-RestMethod http://127.0.0.1:8095/v1/models).data.id` 查询模型名。保持服务窗口运行，Ctrl+C 停服。
+
+### 可选的后台服务和预设
+
+如果希望用 Strata 的 `launch` 保存设置，请先停掉前台服务。以下示例使用 Tier B 和 8K 上下文，按上面的规划结果调整。这里的 `launch --plan` 用于预览启动配置。实际显存和主存检查请使用上面的 `minimax-m2 --plan`。
+
+```powershell
+$run = @('launch', '--family', 'minimax-m2', '--model-path', $model, '--gpu', $gpu, '--tier', 'B', '--context', '8192', '--thinking', 'off', '--port', '8095', '--save-preset', 'm27')
+.\.venv\Scripts\python.exe terminal/strata.py @run --plan
+.\.venv\Scripts\python.exe terminal/strata.py @run --yes --no-tui
+.\.venv\Scripts\python.exe terminal/strata.py launch --status
+```
+
+停服时运行 `.\.venv\Scripts\python.exe terminal/strata.py launch --stop --preset m27`。如果机器上已经有同名预设，请换一个名字。
 
 ## 接入 SillyTavern
 
