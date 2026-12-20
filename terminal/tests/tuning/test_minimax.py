@@ -125,8 +125,8 @@ class MiniMaxTuning(unittest.TestCase):
             self.assertEqual(presets.tune_machine.minimax_worker_choices(), ("auto", 7, 5, 4, 2))
         flags = ["--kv", "--pcie-frac", "--pool-workers", "--host-core", "--pool-affinity"]
         with patch.object(tuning, "engine_flag_inventory", return_value=flags):
-            for tier in ("A", "B"):
-                p = tuning.plan_tuning(Path("strata-minimax-m2"), "cuda", "m2", "generation",
+            for tier, suffix in (("A", ""), ("B", ""), ("A", ".exe"), ("B", ".exe")):
+                p = tuning.plan_tuning(Path("strata-minimax-m2" + suffix), "cuda", "m2", "generation",
                                        {"minimax_tier": tier})
                 dims = {d["id"]: d["values"] for d in p.dimensions}
                 if tier == "A":

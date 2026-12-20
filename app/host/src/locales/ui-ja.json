@@ -14,7 +14,7 @@
  "miniMaxCpu": "キャッシュにないエキスパートを CPU で計算",
  "miniMaxLookup": "繰り返しテキストから続きを予測",
  "miniMaxAdd": "ローカルの MiniMax M2.7 モデル（.gguf または .m2rp）を使用",
- "miniMaxIntro": "UD-Q4_K_M の GGUF か、model.json と .m2rp の重みを含むフォルダーを選択してください。Strata はファイルをその場所で読みます。読み込む前に Linux CUDA エンジンをビルドしてください。",
+ "miniMaxIntro": "UD-Q4_K_M の GGUF か、model.json と .m2rp の重みを含むフォルダーを選択してください。Strata はファイルをその場所で読みます。読み込む前に Windows または Linux 用の CUDA エンジンをビルドしてください。",
  "miniMaxFolder": "モデルのフォルダー、.gguf または .m2rp ファイル",
  "miniMaxPath": "モデルのフォルダーまたは .strata、.gguf、.m2rp ファイル",
  "ui01": "あなたの返答を待っています",

@@ -26,7 +26,7 @@ def select(s, a) -> bool:
     if getattr(a, "custom_label", None):
         raise ValueError("Name the MiniMax launch with --save-preset")
     if getattr(a, "backend", None) not in (None, "auto", "default", "nvidia", "cuda"):
-        raise ValueError("MiniMax M2.7 needs the Linux CUDA source build")
+        raise ValueError("MiniMax M2.7 needs the Windows or Linux CUDA source build")
     s.family, s.model = bundles.FAMILY, bundles.MODEL
     s.custom_id = s.custom_label = None
     if not s.model_path:
@@ -166,8 +166,8 @@ def prepare(runner):
     from strata_cli.launch.runner import LaunchError
     s = runner.s
     exe = Path(s.engine_path)
-    if not sys.platform.startswith("linux") or not exe.is_file() or not os.access(exe, os.X_OK):
-        raise LaunchError(f"MiniMax M2.7 needs its Linux CUDA engine at {exe}.",
+    if not sys.platform.startswith(("linux", "win32")) or not exe.is_file() or not os.access(exe, os.X_OK):
+        raise LaunchError(f"MiniMax M2.7 needs its Windows or Linux CUDA engine at {exe}.",
                           "Build the strata-minimax-m2 target or use --engine-path FILE.", 5)
     runner.emit("engine", "Using the locally built MiniMax CUDA engine.", 100)
     pack = runner.minimax_pack

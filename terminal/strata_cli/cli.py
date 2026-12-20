@@ -1977,7 +1977,7 @@ def _tune_run(a: argparse.Namespace, *, store_root: Path) -> int:
     mini = None
     workload = {"prompt_tokens": a.prompt_tokens, "max_new": a.max_new, "seed": 1, "temperature": 0.0}
     model_path, context = Path(a.model_path) if a.model_path else None, a.context
-    if engine.name == "strata-minimax-m2":
+    if engine.name.lower().removesuffix(".exe") == "strata-minimax-m2":
         from strata_cli import minimax_m2_cmd
         try:
             mini, model_path, context, tier = minimax_m2_cmd.tuning_base(

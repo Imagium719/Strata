@@ -14,7 +14,7 @@
  "miniMaxCpu": "Calculer sur le CPU les experts absents du cache",
  "miniMaxLookup": "Prédire la suite à partir du texte répété",
  "miniMaxAdd": "Utiliser un modèle MiniMax M2.7 local (.gguf ou .m2rp)",
- "miniMaxIntro": "Choisissez un GGUF UD-Q4_K_M ou un dossier contenant model.json et les poids .m2rp. Strata lit les fichiers sur place. Compilez le moteur CUDA pour Linux avant le chargement.",
+ "miniMaxIntro": "Choisissez un GGUF UD-Q4_K_M ou un dossier contenant model.json et les poids .m2rp. Strata lit les fichiers sur place. Compilez le moteur CUDA pour Windows ou Linux avant le chargement.",
  "miniMaxFolder": "Dossier du modèle ou fichier .gguf ou .m2rp",
  "miniMaxPath": "Dossier du modèle ou fichier .strata, .gguf ou .m2rp",
  "ui01": "En attente de votre réponse",

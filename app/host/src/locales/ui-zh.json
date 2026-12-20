@@ -14,7 +14,7 @@
  "miniMaxCpu": "让 CPU 计算未命中的专家",
  "miniMaxLookup": "从重复文本中推测后续内容",
  "miniMaxAdd": "使用本地 MiniMax M2.7 模型（.gguf 或 .m2rp）",
- "miniMaxIntro": "请选择 UD-Q4_K_M 的 GGUF 分片，或包含 model.json 和 .m2rp 权重的文件夹。Strata 直接读取原文件。加载前请先编译 Linux CUDA 引擎。",
+ "miniMaxIntro": "请选择 UD-Q4_K_M 的 GGUF 分片，或包含 model.json 和 .m2rp 权重的文件夹。Strata 直接读取原文件。加载前请先编译 Windows 或 Linux 版 CUDA 引擎。",
  "miniMaxFolder": "模型文件夹、.gguf 或 .m2rp 文件",
  "miniMaxPath": "模型文件夹或 .strata、.gguf、.m2rp 文件",
  "ui01": "等待你的回答",

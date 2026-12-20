@@ -282,11 +282,24 @@ class MiniMax(unittest.TestCase):
             self.assertEqual(server.Service.render_prompt(svc, [], None, {"enable_thinking": on}),
                              prefix if on else prefix + "</think>\n\n")
 
-    @unittest.skipUnless(sys.platform == "linux", "Linux CUDA launcher")
+    def test_windows_binary(self):
+        self.assertTrue(m2.is_engine("strata-minimax-m2.exe", []))
+        self.assertTrue(m2.is_engine("STRATA-MINIMAX-M2.EXE", []))
+        self.assertFalse(m2.is_engine("other.exe", []))
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            name = "strata-minimax-m2.exe"
+            release = root / "Release" / name
+            release.parent.mkdir()
+            release.touch()
+            self.assertEqual(launcher.default_engine(root, name), release)
+            (root / name).touch()
+            self.assertEqual(launcher.default_engine(root, name), root / name)
+
     def test_wire(self):
         with tempfile.TemporaryDirectory() as folder:
-            stub = Path(folder) / m2.EXE
-            stub.write_text("#!/usr/bin/env python3\n" + """import sys
+            stub = Path(folder) / "stub.py"
+            stub.write_text("""import sys
 assert sys.argv[1:4] == ["--serve", "--model", "test.m2rp"]
 print('READY 8192 stop', flush=True)
 for line in sys.stdin:
@@ -301,8 +314,13 @@ for line in sys.stdin:
     print('T 200020')
     print('DONE 2 3 5 10 stop 0 0 2 370 496 126 0 0 1 0 chunk=1024 experts_streamed=7', flush=True)
 """, encoding="utf-8")
-            stub.chmod(0o700)
-            e = server.StrataEngine(str(stub), ["--model", "test.m2rp", "--prefill-batch", "1024"])
+            # Run the real pipes and process lifecycle on both platforms.
+            popen = server.popen
+            def launch(what, argv, **kwargs):
+                self.assertEqual(Path(argv[0]).name, m2.EXE)
+                return popen(what, [sys.executable, str(stub), *argv[1:]], **kwargs)
+            with patch.object(server, "popen", side_effect=launch):
+                e = server.StrataEngine(str(Path(folder) / m2.EXE), ["--model", "test.m2rp", "--prefill-batch", "1024"])
             try:
                 self.assertTrue(e.minimax_m2_engine)
                 self.assertEqual(e.model_path, "test.m2rp")

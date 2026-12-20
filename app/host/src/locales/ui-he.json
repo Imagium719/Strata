@@ -14,7 +14,7 @@
  "miniMaxCpu": "חישוב מומחים שאינם במטמון באמצעות המעבד",
  "miniMaxLookup": "חיזוי המשך לפי טקסט חוזר",
  "miniMaxAdd": "שימוש במודל מקומי של MiniMax M2.7 ‏(.gguf או .m2rp)",
- "miniMaxIntro": "יש לבחור קובץ GGUF מסוג UD-Q4_K_M או תיקייה עם model.json ומשקלי .m2rp. ‏Strata קוראת את הקבצים במקומם. לפני הטעינה יש לבנות את מנוע CUDA עבור Linux.",
+ "miniMaxIntro": "יש לבחור קובץ GGUF מסוג UD-Q4_K_M או תיקייה עם model.json ומשקלי .m2rp. ‏Strata קוראת את הקבצים במקומם. לפני הטעינה יש לבנות את מנוע CUDA עבור Windows או Linux.",
  "miniMaxFolder": "תיקיית מודל או קובץ .gguf או .m2rp",
  "miniMaxPath": "תיקיית מודל או קובץ .strata, .gguf או .m2rp",
  "ui01": "ממתין לתשובה שלכם",

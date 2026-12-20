@@ -1,10 +1,11 @@
-"""MiniMax M2.7, Linux CUDA. Only data files are read from a model bundle."""
+"""MiniMax M2.7, Windows and Linux CUDA. Only data files are read from a model bundle."""
 import json
 from pathlib import Path
 import secrets
+import sys
 
 ARCH = "minimax-m2"
-EXE = "strata-minimax-m2"
+EXE = "strata-minimax-m2.exe" if sys.platform == "win32" else "strata-minimax-m2"
 EOS = 200020
 
 # The M2 template has a thinking switch but no effort words. These are
@@ -17,7 +18,7 @@ def is_m2(cfg):
 
 
 def is_engine(exe, args):
-    return Path(str(exe)).name == EXE or (
+    return Path(str(exe)).name.lower().removesuffix(".exe") == "strata-minimax-m2" or (
         len(args) >= 2 and args[0] == "--model" and (
             str(args[1]).endswith(".m2rp") or
             (str(args[1]).endswith(".gguf") and "--balance-layers" in args and "--prefill-batch" in args)))

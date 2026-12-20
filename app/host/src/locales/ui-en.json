@@ -14,7 +14,7 @@
  "miniMaxCpu": "Use CPU workers for uncached experts",
  "miniMaxLookup": "Draft from repeated text",
  "miniMaxAdd": "Use a local MiniMax M2.7 model (.gguf or .m2rp)",
- "miniMaxIntro": "Choose a UD-Q4_K_M GGUF or a folder with model.json and .m2rp weights. Strata reads the files in place. Build the Linux CUDA engine before loading.",
+ "miniMaxIntro": "Choose a UD-Q4_K_M GGUF or a folder with model.json and .m2rp weights. Strata reads the files in place. Build the CUDA engine for Windows or Linux before loading.",
  "miniMaxFolder": "Model folder, .gguf or .m2rp file",
  "miniMaxPath": "Model folder or a .strata, .gguf or .m2rp file",
  "ui01": "Waiting for your answer",

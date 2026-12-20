@@ -189,7 +189,7 @@ class MiniMaxLaunch(unittest.TestCase):
         (self.root / "small.m2rp").write_bytes(b"broken")
         self.cli("--plan", "--model-path", str(self.root), ok=False)
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "source engine")
+    @unittest.skipUnless(sys.platform.startswith(("linux", "win32")), "source engine")
     def test_profile(self):
         from strata_control import profiles
         s = settings.LaunchSettings(name="my-minimax", family=bundles.FAMILY, model=bundles.MODEL,
@@ -277,7 +277,7 @@ class MiniMaxLaunch(unittest.TestCase):
         make = minimax.config
         def test_config(*a, **kw):
             return {**make(*a, **kw), "exe": sys.executable}
-        with mock.patch.object(minimax, "config", side_effect=test_config), mock.patch("sys.platform", "linux"):
+        with mock.patch.object(minimax, "config", side_effect=test_config), mock.patch("sys.platform", "win32"):
             response = tools.call("strata_install", {**args, "confirm": True})
         self.assertEqual(response["install"]["run_id"], minimax_install.identifier(self.root))
         file, = owner.configs()

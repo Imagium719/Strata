@@ -63,7 +63,7 @@ def register(owner, path: str, *, confirm=False, gpu=None, gpus=None, context=No
             "partly_downloaded": False, "model_dir": str(pack.root), "config": out.name}
     if not confirm:
         return {"summary": "Register the MiniMax M2.7 bundle in place.", "plan": plan, "preview": preview(path)}
-    if not sys.platform.startswith("linux") or not Path(cfg["exe"]).is_file() or not os.access(cfg["exe"], os.X_OK):
+    if not sys.platform.startswith(("linux", "win32")) or not Path(cfg["exe"]).is_file() or not os.access(cfg["exe"], os.X_OK):
         raise ValueError("Build the strata-minimax-m2 target in engine/build/m27 before adding the bundle")
     cfg.update(host="127.0.0.1", port=s.port, open_browser=False, custom=True, display_name=pack.info["name"],
                custom_bytes=pack.info["file_bytes"], base_family=s.family, base_model=s.model, config_version=1)

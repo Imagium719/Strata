@@ -12,7 +12,7 @@ def _workers(value):
 
 
 def add_parser(sp):
-    p = sp.add_parser("minimax-m2", help="plan or serve a local MiniMax M2.7 GGUF or RP bundle (Linux CUDA)")
+    p = sp.add_parser("minimax-m2", help="plan or serve a local MiniMax M2.7 GGUF or RP bundle (Windows or Linux CUDA)")
     add_options(p)
 
 
@@ -98,6 +98,15 @@ def add_options(p):
     mode.add_argument("--print-config", action="store_true", help="write Strata server JSON to stdout without starting")
 
 
+def default_engine(directory: Path, name: str) -> Path:
+    # Ninja puts the executable here. Visual Studio adds a configuration folder.
+    direct = directory / name
+    release = directory / "Release" / name
+    if name.endswith(".exe") and not direct.is_file() and release.is_file():
+        return release
+    return direct
+
+
 def config(a, *, bundle=None, preview=False):
     from serve import minimax_m2_kind as m2
     from strata_control import minimax_bundle
@@ -122,7 +131,7 @@ def config(a, *, bundle=None, preview=False):
         asset("chat_template.jinja")
         if model.suffix != ".m2rp" or (not pending and model.stat().st_size != info["file_bytes"]):
             raise ValueError("expected a complete .m2rp file matching model.json")
-    exe = a.exe or Path(__file__).resolve().parents[2] / "engine/build/m27/src/minimax_m2" / m2.EXE
+    exe = a.exe or default_engine(Path(__file__).resolve().parents[2] / "engine/build/m27/src/minimax_m2", m2.EXE)
     gpu = [int(i) for i in a.gpu.split(",")]
     if not 1 <= len(gpu) <= 6 or min(gpu) < 0 or len(gpu) != len(set(gpu)):
         raise ValueError("choose 1 to 6 distinct nonnegative GPU indices")

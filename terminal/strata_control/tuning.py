@@ -781,7 +781,7 @@ def plan_tuning(engine: Path, backend: str, model: str, objective: str,
     flags = engine_flag_inventory(engine, wanted=dimension_flags() | _arm_flags())
     offered, excluded = validate_dimensions(backend, flags)
     held = set(hold)
-    if engine.name == "strata-minimax-m2":
+    if engine.name.lower().removesuffix(".exe") == "strata-minimax-m2":
         # This engine spells an automatically sized pool "auto". A model
         # fully resident in VRAM has no CPU or PCIe work to split.
         from dataclasses import replace
