@@ -12,11 +12,11 @@ std::string Model::vram(const std::string& line) {
         require(!(input >> text), "expected VRAM [reserve_mib [device]]");
     }
 
-    auto memory = [](int d) {
+    auto memory = [this](int d) {
         GPU(cudaSetDevice(d));
         size_t free, total;
         GPU(cudaMemGetInfo(&free, &total));
-        return free;
+        return cards[d].budget.limit(d, free);
     };
     const size_t want = size_t(target)*MiB;
     size_t need = 0, pinned = 0;
@@ -34,6 +34,7 @@ std::string Model::vram(const std::string& line) {
     }
     constexpr size_t Headroom = 3*GiB;
     if (need) {
+        require(need <= shared_limit(visible), "insufficient WDDM shared memory to park experts");
         require(available() > need + Headroom, "not enough free RAM to release this much VRAM");
         require(need + pinned <= host_cap, "not enough room in --host-expert-mib to release this much VRAM");
     }

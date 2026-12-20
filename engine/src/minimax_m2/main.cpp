@@ -138,6 +138,7 @@ struct Counters {
 };
 
 struct Card : PromptBuffers {
+    DeviceBudget budget;
     std::mutex lock;
     Residency banks[BatchMoe::MaxGroups];
     std::unique_ptr<AdaptCopies> copies;
@@ -257,7 +258,7 @@ struct Model {
     bool capture_pipeline = false;
     std::array<Byte, Layers * Experts> mask{};
     std::vector<float> original_bias;
-    int n_cards = 0;
+    int n_cards = 0, visible = 0;
     std::array<int, MaxCards + 1> cuts{};
     Card cards[MaxCards];
     Layer layers[Layers];
@@ -401,7 +402,6 @@ void Model::load(const std::string& path, bool plan) {
             if (layer < 0) footprint[current_layer].mandatory += bytes + pad;
         } else if (layer < 0) cards[card].fixed += bytes + pad;
     };
-    int visible = 0;
     GPU(cudaGetDeviceCount(&visible));
     n_cards = helper_config.configure(visible);
     require(!elastic || n_cards == visible, "--vram-elastic needs layer splitting without helper cards");
@@ -573,6 +573,7 @@ void Model::load(const std::string& path, bool plan) {
             std::cerr << "GPU " << d << " planning cap " << vram_cap / MiB
                       << " MiB, already allocated " << used / MiB << " MiB\n";
         }
+        room = c.budget.limit(d, room);
         // Leave additional room for a device with another active workload.
         if (study) {
             cudaDeviceProp prop{};

@@ -1,12 +1,42 @@
 #pragma once
 #include "strata/core/expert_source.hpp"
 #include "strata/platform/memory.hpp"
+#include <cuda_runtime.h>
+#ifdef _WIN32
+#include "strata/platform/vram_guard_driver.hpp"
+#endif
 #include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
 
 namespace mm2 {
 namespace memory = strata::core::detail;
+
+// The caller still checks cudaMemGetInfo. On Windows also account for the
+// process's WDDM budget and desktop clients that CUDA may not see.
+class DeviceBudget {
+#ifdef _WIN32
+    strata::platform::VramGuard guard_;
+    bool initialized_ = false;
+#endif
+  public:
+    size_t limit(int device, size_t driver_free) {
+#ifdef _WIN32
+        if (!initialized_) {
+            auto cfg = strata::platform::make_cuda_config(device);
+            cfg.read_env = false;
+            guard_.init(cfg);
+            initialized_ = true;
+        }
+        const auto snapshot = guard_.sample();
+        if (snapshot.source != strata::platform::VramSnapshot::None)
+            return std::min<size_t>(driver_free, snapshot.headroom_bytes);
+#else
+        (void) device;
+#endif
+        return driver_free;
+    }
+};
 
 inline memory::HostMemory host_memory() {
     memory::HostMemory m;

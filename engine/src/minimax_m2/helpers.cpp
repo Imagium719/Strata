@@ -1,4 +1,5 @@
 #include "helpers.hpp"
+#include "host_memory.hpp"
 
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/peer_experts.hpp"
@@ -160,6 +161,7 @@ Helpers::Helpers(HelperConfig config, int stages, int visible, int capacity, siz
         }
         size_t free = 0, total = 0;
         checked(cudaMemGetInfo(&free, &total));
+        free = DeviceBudget{}.limit(device, free);
         const size_t reserve = MiB * config.reserve_mib;
         gpu.budget = free > reserve ? free-reserve : 0;
     }

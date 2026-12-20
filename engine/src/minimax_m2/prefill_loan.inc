@@ -39,12 +39,13 @@ struct PrefillLoan {
             const size_t used = total - room;
             if (model.vram_cap && model.vram_cap < total)
                 room = model.vram_cap - std::min(used, model.vram_cap);
+            room = c.budget.limit(d, room);
             const auto reserve = (192 + model.reserve_mib) * MiB;
             stages[d].room = room > reserve ? room - reserve : 0;
         }
         const auto free = available();
-        const size_t allowed = std::min(free > 3*GiB ? free - 3*GiB : 0,
-                                        model.host_cap - std::min(pinned, model.host_cap));
+        const size_t allowed = std::min<size_t>({free > 3*GiB ? free - 3*GiB : 0,
+            model.host_cap - std::min(pinned, model.host_cap), shared_limit(model.visible)});
         const int small = model.permanent_rows();
         for (int n = limit; n > small; n = ((n-1)/256)*256) {
             const size_t bytes = PromptArena{}.bind(n, model.mode);
