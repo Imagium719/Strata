@@ -297,6 +297,7 @@ class MiniMaxLaunch(unittest.TestCase):
         with mock.patch.object(minimax, "config", side_effect=test_config), mock.patch("sys.platform", "win32"):
             response = tools.call("strata_install", {**args, "confirm": True})
         self.assertEqual(response["install"]["run_id"], minimax_install.identifier(self.root))
+        self.assertEqual(response["install"]["run_id"], minimax_install.identifier(directory / ".." / self.root.name))
         file, = owner.configs()
         row = owner.describe_config(file)
         self.assertTrue(row["ready"])

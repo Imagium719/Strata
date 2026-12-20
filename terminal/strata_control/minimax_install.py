@@ -22,7 +22,8 @@ def inspect(path: str):
 
 
 def identifier(root: Path) -> str:
-    return bundles.FAMILY + "-" + hashlib.sha256(os.fsencode(root)).hexdigest()[:12]
+    # Match the bundle reader even for a Windows short path or directory junction.
+    return bundles.FAMILY + "-" + hashlib.sha256(os.fsencode(root.resolve())).hexdigest()[:12]
 
 
 def preview(path: str) -> dict:
